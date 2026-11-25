@@ -3,49 +3,106 @@ use similar::{ChangeTag, TextDiff};
 use std::io::{self, Write};
 use std::path::Path;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Header,
+    Hunk,
+    Add,
+    Delete,
+    Context,
+    Info,
+    Footer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffPreviewLine {
+    pub kind: DiffLineKind,
+    pub text: String,
+}
+
 pub struct DiffViewer;
 
 impl DiffViewer {
-    /// Render a colorized unified diff between old_text and new_text
-    pub fn render_diff(file_path: &Path, old_text: &str, new_text: &str) -> String {
+    /// Build structured, ANSI-free diff lines reusable across both CLI stdout and TUI modals.
+    pub fn build_diff_lines(file_path: &Path, old_text: &str, new_text: &str) -> Vec<DiffPreviewLine> {
         let diff = TextDiff::from_lines(old_text, new_text);
-        let mut output = String::new();
+        let mut lines = Vec::new();
 
-        let header = format!(
-            "╭── 📝 DIFF PREVIEW: {} ──────────────────────────────╮",
-            file_path.display()
-        );
-        output.push_str(&header.cyan().bold().to_string());
-        output.push('\n');
+        lines.push(DiffPreviewLine {
+            kind: DiffLineKind::Header,
+            text: format!("📝 {}", file_path.display()),
+        });
 
         let mut has_changes = false;
         for (idx, group) in diff.grouped_ops(3).iter().enumerate() {
             if idx > 0 {
-                output.push_str(&format!("{}\n", "--- @@ ---".blue()));
+                lines.push(DiffPreviewLine {
+                    kind: DiffLineKind::Hunk,
+                    text: "--- @@ ---".to_string(),
+                });
             }
             for op in group {
                 for change in diff.iter_changes(op) {
                     has_changes = true;
-                    let sign = match change.tag() {
-                        ChangeTag::Delete => "-".red().bold(),
-                        ChangeTag::Insert => "+".green().bold(),
-                        ChangeTag::Equal => " ".normal(),
+                    let line_clean = change.value().trim_end_matches(['\r', '\n']);
+                    let (kind, prefix) = match change.tag() {
+                        ChangeTag::Delete => (DiffLineKind::Delete, "-"),
+                        ChangeTag::Insert => (DiffLineKind::Add, "+"),
+                        ChangeTag::Equal => (DiffLineKind::Context, " "),
                     };
-                    let line_str = change.value();
-                    let line_clean = line_str.trim_end_matches(['\r', '\n']);
-                    let formatted = match change.tag() {
-                        ChangeTag::Delete => format!("{} {}", sign, line_clean.red()),
-                        ChangeTag::Insert => format!("{} {}", sign, line_clean.green()),
-                        ChangeTag::Equal => format!("{} {}", sign, line_clean.dimmed()),
-                    };
-                    output.push_str(&formatted);
-                    output.push('\n');
+                    lines.push(DiffPreviewLine {
+                        kind,
+                        text: format!("{} {}", prefix, line_clean),
+                    });
                 }
             }
         }
 
         if !has_changes {
-            output.push_str(&format!("  {}\n", "(Tidak ada perubahan isi file)".dimmed()));
+            lines.push(DiffPreviewLine {
+                kind: DiffLineKind::Info,
+                text: "(Tidak ada perubahan isi file)".to_string(),
+            });
+        }
+
+        lines
+    }
+
+    /// Render a colorized unified diff between old_text and new_text
+    pub fn render_diff(file_path: &Path, old_text: &str, new_text: &str) -> String {
+        let structured = Self::build_diff_lines(file_path, old_text, new_text);
+        let mut output = String::new();
+
+        for line in structured {
+            match line.kind {
+                DiffLineKind::Header => {
+                    let header = format!(
+                        "╭── 📝 DIFF PREVIEW: {} ──────────────────────────────╮",
+                        file_path.display()
+                    );
+                    output.push_str(&header.cyan().bold().to_string());
+                    output.push('\n');
+                }
+                DiffLineKind::Hunk => {
+                    output.push_str(&format!("{}\n", line.text.blue()));
+                }
+                DiffLineKind::Delete => {
+                    let body = line.text.strip_prefix("- ").unwrap_or(&line.text);
+                    output.push_str(&format!("{} {}\n", "-".red().bold(), body.red()));
+                }
+                DiffLineKind::Add => {
+                    let body = line.text.strip_prefix("+ ").unwrap_or(&line.text);
+                    output.push_str(&format!("{} {}\n", "+".green().bold(), body.green()));
+                }
+                DiffLineKind::Context => {
+                    let body = line.text.strip_prefix("  ").unwrap_or(&line.text);
+                    output.push_str(&format!("  {}\n", body.dimmed()));
+                }
+                DiffLineKind::Info => {
+                    output.push_str(&format!("  {}\n", line.text.dimmed()));
+                }
+                DiffLineKind::Footer => {}
+            }
         }
 
         output.push_str(&"╰─────────────────────────────────────────────────────────────╯".cyan().bold().to_string());

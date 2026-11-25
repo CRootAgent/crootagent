@@ -23,9 +23,10 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, ToolConfirmRequest};
 use crate::config::Config;
 use crate::db::{Database, DbSession};
+use crate::diff::DiffLineKind;
 use crate::document::DocumentEngine;
 use crate::provider::FailoverInfo;
 use crate::router::LlmRouter;
@@ -368,10 +369,18 @@ pub struct TuiApp {
     pub interrupt_armed: bool,
     pub armed_time: Option<Instant>,
     pub spinner_frame: usize,
+    pub pending_confirm: Option<PendingConfirmState>,
 
     // Error & Timing
     pub api_error: Option<String>,
     pub start_time: Instant,
+}
+
+pub struct PendingConfirmState {
+    pub request: ToolConfirmRequest,
+    pub responder: tokio::sync::oneshot::Sender<bool>,
+    pub scroll_offset: usize,
+    pub max_scroll: usize,
 }
 
 impl TuiApp {
@@ -493,6 +502,7 @@ impl TuiApp {
             interrupt_armed: false,
             armed_time: None,
             spinner_frame: 0,
+            pending_confirm: None,
             api_error,
             start_time: Instant::now(),
         })
@@ -740,6 +750,7 @@ impl TuiApp {
         self.is_loading = false;
         self.interrupt_armed = false;
         self.armed_time = None;
+        self.pending_confirm = None;
         self.refresh_sessions();
         Ok(())
     }
@@ -792,6 +803,7 @@ impl TuiApp {
         self.is_loading = false;
         self.interrupt_armed = false;
         self.armed_time = None;
+        self.pending_confirm = None;
         Ok(())
     }
 
@@ -1031,17 +1043,37 @@ pub enum BgTaskOutput {
     Prd { reply: String, session: Session, out_path: &'static str, failover: Option<FailoverInfo> },
     Tasklist { reply: String, session: Session, out_path: &'static str, failover: Option<FailoverInfo> },
     FetchedModels { provider: String, models: Vec<String> },
+    ConfirmTool { request: ToolConfirmRequest, responder: tokio::sync::oneshot::Sender<bool> },
     Error(String),
 }
 
 fn spawn_agent_task(
     tx: tokio::sync::mpsc::Sender<BgTaskOutput>,
-    agent: Agent,
+    mut agent: Agent,
     mut sess: Session,
     prompt: String,
     mode: String,
     artifact_path: Option<&'static str>,
 ) -> tokio::task::JoinHandle<()> {
+    let confirm_tx = tx.clone();
+    agent.confirm_handler = Some(Arc::new(move |req| {
+        let confirm_tx = confirm_tx.clone();
+        Box::pin(async move {
+            let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+            if confirm_tx
+                .send(BgTaskOutput::ConfirmTool {
+                    request: req,
+                    responder: resp_tx,
+                })
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            resp_rx.await.unwrap_or(false)
+        })
+    }));
+
     tokio::spawn(async move {
         match agent.step_with_mode_detailed(&mut sess, &prompt, &mode).await {
             Ok(outcome) => {
@@ -1514,7 +1546,7 @@ pub async fn run_tui(session: Session, config: Config, cli_yes: bool) -> Result<
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let (task_tx, mut task_rx) = tokio::sync::mpsc::channel::<BgTaskOutput>(1);
+    let (task_tx, mut task_rx) = tokio::sync::mpsc::channel::<BgTaskOutput>(16);
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
 
     loop {
@@ -1528,90 +1560,104 @@ pub async fn run_tui(session: Session, config: Config, cli_yes: bool) -> Result<
             }
         }
 
-        // Check if background task completed
-        if let Ok(output) = task_rx.try_recv() {
-            active_task = None;
-            app.is_loading = false;
-            app.interrupt_armed = false;
-            app.armed_time = None;
-
+        // Check if background task emitted a confirmation request or finished
+        while let Ok(output) = task_rx.try_recv() {
             match output {
-                BgTaskOutput::Chat { reply, session, failover } => {
-                    app.session = session;
-                    let current_mode_name = app.mode.name().to_string();
-                    let current_mode_color = app.mode.color();
-                    let current_model_info = app.apply_failover(failover);
-                    app.messages.push(ChatMessageItem {
-                        sender: "Lontar".to_string(),
-                        text: reply,
-                        mode_name: current_mode_name,
-                        mode_color: current_mode_color,
-                        model_info: current_model_info,
+                BgTaskOutput::ConfirmTool { request, responder } => {
+                    app.pending_confirm = Some(PendingConfirmState {
+                        request,
+                        responder,
+                        scroll_offset: 0,
+                        max_scroll: 0,
                     });
-                    app.refresh_docs();
-                    app.scroll_to_bottom();
                 }
-                BgTaskOutput::StudyGuide { reply, session, out_path, failover } => {
-                    app.session = session;
-                    let model_info = app.apply_failover(failover);
-                    app.messages.push(ChatMessageItem {
-                        sender: "Lontar".to_string(),
-                        text: format!("✔ Tersimpan ke `{}`:\n\n{}", out_path, reply),
-                        mode_name: "Study".to_string(),
-                        mode_color: COLOR_STUDY,
-                        model_info,
-                    });
-                    app.refresh_docs();
-                    app.scroll_to_bottom();
-                }
-                BgTaskOutput::Prd { reply, session, out_path, failover } => {
-                    app.session = session;
-                    let model_info = app.apply_failover(failover);
-                    app.messages.push(ChatMessageItem {
-                        sender: "Lontar".to_string(),
-                        text: format!("✔ Tersimpan ke `{}`:\n\n{}", out_path, reply),
-                        mode_name: "Plan".to_string(),
-                        mode_color: COLOR_PLAN,
-                        model_info,
-                    });
-                    app.refresh_docs();
-                    app.scroll_to_bottom();
-                }
-                BgTaskOutput::Tasklist { reply, session, out_path, failover } => {
-                    app.session = session;
-                    let model_info = app.apply_failover(failover);
-                    app.messages.push(ChatMessageItem {
-                        sender: "Lontar".to_string(),
-                        text: format!("✔ Tersimpan ke `{}`:\n\n{}", out_path, reply),
-                        mode_name: "Plan".to_string(),
-                        mode_color: COLOR_PLAN,
-                        model_info,
-                    });
-                    app.refresh_docs();
-                    app.scroll_to_bottom();
-                }
-                BgTaskOutput::FetchedModels { provider, models } => {
-                    let text = app.apply_fetched_models_with_save(&provider, &models, true);
-                    app.messages.push(ChatMessageItem {
-                        sender: "System".to_string(),
-                        text,
-                        mode_name: app.mode.name().to_string(),
-                        mode_color: app.mode.color(),
-                        model_info: format!("{} {}", app.active_model, app.active_provider),
-                    });
-                    app.scroll_to_bottom();
-                }
-                BgTaskOutput::Error(err_msg) => {
-                    let formatted = format_api_error(&err_msg);
-                    app.api_error = Some(formatted.clone());
-                    app.messages.push(ChatMessageItem {
-                        sender: "Error".to_string(),
-                        text: formatted,
-                        mode_name: app.mode.name().to_string(),
-                        mode_color: app.mode.color(),
-                        model_info: format!("{} {}", app.active_model, app.active_provider),
-                    });
-                    app.scroll_to_bottom();
+                completed => {
+                    active_task = None;
+                    app.is_loading = false;
+                    app.interrupt_armed = false;
+                    app.armed_time = None;
+                    app.pending_confirm = None;
+
+                    match completed {
+                        BgTaskOutput::Chat { reply, session, failover } => {
+                            app.session = session;
+                            let current_mode_name = app.mode.name().to_string();
+                            let current_mode_color = app.mode.color();
+                            let current_model_info = app.apply_failover(failover);
+                            app.messages.push(ChatMessageItem {
+                                sender: "Lontar".to_string(),
+                                text: reply,
+                                mode_name: current_mode_name,
+                                mode_color: current_mode_color,
+                                model_info: current_model_info,
+                            });
+                            app.refresh_docs();
+                            app.scroll_to_bottom();
+                        }
+                        BgTaskOutput::StudyGuide { reply, session, out_path, failover } => {
+                            app.session = session;
+                            let model_info = app.apply_failover(failover);
+                            app.messages.push(ChatMessageItem {
+                                sender: "Lontar".to_string(),
+                                text: format!("✔ Tersimpan ke `{}`:\n\n{}", out_path, reply),
+                                mode_name: "Study".to_string(),
+                                mode_color: COLOR_STUDY,
+                                model_info,
+                            });
+                            app.refresh_docs();
+                            app.scroll_to_bottom();
+                        }
+                        BgTaskOutput::Prd { reply, session, out_path, failover } => {
+                            app.session = session;
+                            let model_info = app.apply_failover(failover);
+                            app.messages.push(ChatMessageItem {
+                                sender: "Lontar".to_string(),
+                                text: format!("✔ Tersimpan ke `{}`:\n\n{}", out_path, reply),
+                                mode_name: "Plan".to_string(),
+                                mode_color: COLOR_PLAN,
+                                model_info,
+                            });
+                            app.refresh_docs();
+                            app.scroll_to_bottom();
+                        }
+                        BgTaskOutput::Tasklist { reply, session, out_path, failover } => {
+                            app.session = session;
+                            let model_info = app.apply_failover(failover);
+                            app.messages.push(ChatMessageItem {
+                                sender: "Lontar".to_string(),
+                                text: format!("✔ Tersimpan ke `{}`:\n\n{}", out_path, reply),
+                                mode_name: "Plan".to_string(),
+                                mode_color: COLOR_PLAN,
+                                model_info,
+                            });
+                            app.refresh_docs();
+                            app.scroll_to_bottom();
+                        }
+                        BgTaskOutput::FetchedModels { provider, models } => {
+                            let text = app.apply_fetched_models_with_save(&provider, &models, true);
+                            app.messages.push(ChatMessageItem {
+                                sender: "System".to_string(),
+                                text,
+                                mode_name: app.mode.name().to_string(),
+                                mode_color: app.mode.color(),
+                                model_info: format!("{} {}", app.active_model, app.active_provider),
+                            });
+                            app.scroll_to_bottom();
+                        }
+                        BgTaskOutput::Error(err_msg) => {
+                            let formatted = format_api_error(&err_msg);
+                            app.api_error = Some(formatted.clone());
+                            app.messages.push(ChatMessageItem {
+                                sender: "Error".to_string(),
+                                text: formatted,
+                                mode_name: app.mode.name().to_string(),
+                                mode_color: app.mode.color(),
+                                model_info: format!("{} {}", app.active_model, app.active_provider),
+                            });
+                            app.scroll_to_bottom();
+                        }
+                        BgTaskOutput::ConfirmTool { .. } => unreachable!(),
+                    }
                 }
             }
         }
@@ -1624,7 +1670,9 @@ pub async fn run_tui(session: Session, config: Config, cli_yes: bool) -> Result<
                 Event::Mouse(mouse) => {
                     match mouse.kind {
                         MouseEventKind::ScrollUp => {
-                            if app.show_commands_modal {
+                            if let Some(ref mut confirm) = app.pending_confirm {
+                                confirm.scroll_offset = confirm.scroll_offset.saturating_sub(3);
+                            } else if app.show_commands_modal {
                                 app.selected_command_index = app.selected_command_index.saturating_sub(1);
                                 if app.selected_command_index < app.palette_scroll_offset {
                                     app.palette_scroll_offset = app.selected_command_index;
@@ -1644,7 +1692,9 @@ pub async fn run_tui(session: Session, config: Config, cli_yes: bool) -> Result<
                             }
                         }
                         MouseEventKind::ScrollDown => {
-                            if app.show_commands_modal {
+                            if let Some(ref mut confirm) = app.pending_confirm {
+                                confirm.scroll_offset = (confirm.scroll_offset + 3).min(confirm.max_scroll);
+                            } else if app.show_commands_modal {
                                 let filtered = app.get_filtered_palette();
                                 if !filtered.is_empty() {
                                     let max_idx = filtered.len().saturating_sub(1);
@@ -1682,6 +1732,77 @@ pub async fn run_tui(session: Session, config: Config, cli_yes: bool) -> Result<
                     if key.kind == KeyEventKind::Release {
                         continue;
                     }
+                // Modal 0: HITL Tool Confirmation Modal (must take priority over loading guard)
+                if let Some(mut confirm) = app.pending_confirm.take() {
+                    let target_desc = confirm
+                        .request
+                        .target_path
+                        .clone()
+                        .unwrap_or_else(|| confirm.request.summary.clone());
+                    match (key.modifiers, key.code) {
+                        (KeyModifiers::CONTROL, KeyCode::Char('c')) => {
+                            drop(confirm);
+                            if let Some(h) = active_task.take() {
+                                h.abort();
+                            }
+                            app.is_loading = false;
+                            app.interrupt_armed = false;
+                            app.armed_time = None;
+                            app.messages.push(ChatMessageItem {
+                                sender: "Lontar".to_string(),
+                                text: "· interrupted".to_string(),
+                                mode_name: app.mode.name().to_string(),
+                                mode_color: app.mode.color(),
+                                model_info: format!("{} {}", app.active_model, app.active_provider),
+                            });
+                            app.scroll_to_bottom();
+                        }
+                        (_, KeyCode::Char('y')) | (_, KeyCode::Char('Y')) | (_, KeyCode::Enter) => {
+                            let tool_name = confirm.request.tool_name.clone();
+                            let _ = confirm.responder.send(true);
+                            app.messages.push(ChatMessageItem {
+                                sender: "System".to_string(),
+                                text: format!("✔ Disetujui ({}): {}", tool_name, target_desc),
+                                mode_name: app.mode.name().to_string(),
+                                mode_color: app.mode.color(),
+                                model_info: format!("{} {}", app.active_model, app.active_provider),
+                            });
+                            app.scroll_to_bottom();
+                        }
+                        (_, KeyCode::Char('n')) | (_, KeyCode::Char('N')) | (_, KeyCode::Esc) => {
+                            let tool_name = confirm.request.tool_name.clone();
+                            let _ = confirm.responder.send(false);
+                            app.messages.push(ChatMessageItem {
+                                sender: "System".to_string(),
+                                text: format!("✖ Dibatalkan ({}): {}", tool_name, target_desc),
+                                mode_name: app.mode.name().to_string(),
+                                mode_color: app.mode.color(),
+                                model_info: format!("{} {}", app.active_model, app.active_provider),
+                            });
+                            app.scroll_to_bottom();
+                        }
+                        (_, KeyCode::Up) | (_, KeyCode::Char('k')) => {
+                            confirm.scroll_offset = confirm.scroll_offset.saturating_sub(1);
+                            app.pending_confirm = Some(confirm);
+                        }
+                        (_, KeyCode::Down) | (_, KeyCode::Char('j')) => {
+                            confirm.scroll_offset = (confirm.scroll_offset + 1).min(confirm.max_scroll);
+                            app.pending_confirm = Some(confirm);
+                        }
+                        (_, KeyCode::PageUp) => {
+                            confirm.scroll_offset = confirm.scroll_offset.saturating_sub(8);
+                            app.pending_confirm = Some(confirm);
+                        }
+                        (_, KeyCode::PageDown) => {
+                            confirm.scroll_offset = (confirm.scroll_offset + 8).min(confirm.max_scroll);
+                            app.pending_confirm = Some(confirm);
+                        }
+                        _ => {
+                            app.pending_confirm = Some(confirm);
+                        }
+                    }
+                    continue;
+                }
                 // If loading, Esc arms and triggers interrupt (OpenCode parity)
                 if app.is_loading {
                     match (key.modifiers, key.code) {
@@ -2843,6 +2964,10 @@ fn ui(f: &mut Frame, app: &mut TuiApp) {
     if app.show_connect_modal {
         render_connect_modal(f, app, size);
     }
+
+    if app.pending_confirm.is_some() {
+        render_confirm_modal(f, app, size);
+    }
 }
 
 // ── 1. Pure OpenCode Home View (Prompt at Bottom, Pixel Logo in Center) ──────
@@ -2917,6 +3042,7 @@ fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
         && !app.show_sessions_modal
         && !app.show_sources_modal
         && !app.show_connect_modal
+        && app.pending_confirm.is_none()
     {
         render_slash_suggestions(f, app, card_area);
     }
@@ -3041,6 +3167,7 @@ fn render_active_view(f: &mut Frame, app: &mut TuiApp, area: Rect) {
         && !app.show_sessions_modal
         && !app.show_sources_modal
         && !app.show_connect_modal
+        && app.pending_confirm.is_none()
     {
         render_slash_suggestions(f, app, card_area);
     }
@@ -3823,6 +3950,147 @@ fn render_connect_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
         Span::styled("cancel", Style::default().fg(TEXT_DIM)),
     ]);
     f.render_widget(Paragraph::new(footer_line).alignment(Alignment::Right), inner_chunks[4]);
+}
+
+fn wrap_diff_line(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 || text.is_empty() {
+        return vec![text.to_string()];
+    }
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .chunks(max_width)
+        .map(|chunk| chunk.iter().collect::<String>())
+        .collect()
+}
+
+// ── 6C. HITL Confirmation & Diff Preview Modal ───────────────────────────────
+fn render_confirm_modal(f: &mut Frame, app: &mut TuiApp, area: Rect) {
+    let Some(confirm) = app.pending_confirm.as_mut() else {
+        return;
+    };
+
+    let modal_width = 90.min(area.width.saturating_sub(4));
+    let modal_height = 24.min(area.height.saturating_sub(4));
+    if modal_width < 20 || modal_height < 10 {
+        return;
+    }
+    let modal_x = (area.width.saturating_sub(modal_width)) / 2;
+    let modal_y = (area.height.saturating_sub(modal_height)) / 2;
+
+    let modal_rect = Rect {
+        x: area.x + modal_x,
+        y: area.y + modal_y,
+        width: modal_width,
+        height: modal_height,
+    };
+
+    f.render_widget(Clear, modal_rect);
+
+    let modal_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(HIGHLIGHT_PEACH))
+        .style(Style::default().bg(BG_MODAL));
+
+    let inner = modal_block.inner(modal_rect);
+    f.render_widget(modal_block, modal_rect);
+
+    let inner_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Header
+            Constraint::Length(1), // Summary
+            Constraint::Min(4),    // Diff / Preview Box
+            Constraint::Length(1), // Footer controls
+        ])
+        .split(inner);
+
+    let header_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
+        .split(inner_chunks[0]);
+
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "⚡ Konfirmasi Perubahan (HITL)",
+            Style::default().fg(HIGHLIGHT_PEACH).add_modifier(Modifier::BOLD),
+        ))),
+        header_chunks[0],
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled("[Y/n]  esc tolak", Style::default().fg(TEXT_DIM))))
+            .alignment(Alignment::Right),
+        header_chunks[1],
+    );
+
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!("{} ", confirm.request.tool_name),
+                Style::default().fg(COLOR_BUILD).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(&confirm.request.summary, Style::default().fg(TEXT_PRIMARY)),
+        ])),
+        inner_chunks[1],
+    );
+
+    let preview_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_SUBTLE))
+        .style(Style::default().bg(BG_CARD));
+    let preview_inner = preview_block.inner(inner_chunks[2]);
+    f.render_widget(preview_block, inner_chunks[2]);
+
+    let wrap_width = (preview_inner.width as usize).saturating_sub(2).max(12);
+    let mut rendered_lines: Vec<Line<'static>> = Vec::new();
+    for entry in &confirm.request.diff_lines {
+        let style = match entry.kind {
+            DiffLineKind::Header | DiffLineKind::Hunk | DiffLineKind::Footer => {
+                Style::default().fg(COLOR_BUILD).add_modifier(Modifier::BOLD)
+            }
+            DiffLineKind::Add => Style::default().fg(COLOR_STUDY),
+            DiffLineKind::Delete => Style::default().fg(Color::Rgb(248, 113, 113)),
+            DiffLineKind::Context => Style::default().fg(TEXT_DIM),
+            DiffLineKind::Info => Style::default().fg(TEXT_PRIMARY),
+        };
+        for chunk in wrap_diff_line(&entry.text, wrap_width) {
+            rendered_lines.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(chunk, style),
+            ]));
+        }
+    }
+    if rendered_lines.is_empty() {
+        rendered_lines.push(Line::from(Span::styled(
+            " (Tidak ada preview tambahan)",
+            Style::default().fg(TEXT_DIM),
+        )));
+    }
+
+    let visible_h = preview_inner.height as usize;
+    confirm.max_scroll = rendered_lines.len().saturating_sub(visible_h);
+    confirm.scroll_offset = confirm.scroll_offset.min(confirm.max_scroll);
+
+    let visible_slice: Vec<Line<'static>> = rendered_lines
+        .into_iter()
+        .skip(confirm.scroll_offset)
+        .take(visible_h)
+        .collect();
+    f.render_widget(Paragraph::new(visible_slice), preview_inner);
+
+    let footer_line = Line::from(vec![
+        Span::styled("y / enter ", Style::default().fg(COLOR_STUDY).add_modifier(Modifier::BOLD)),
+        Span::styled("Terapkan    ", Style::default().fg(TEXT_DIM)),
+        Span::styled("n / esc ", Style::default().fg(Color::Rgb(248, 113, 113)).add_modifier(Modifier::BOLD)),
+        Span::styled("Batalkan    ", Style::default().fg(TEXT_DIM)),
+        Span::styled("↑/↓ ", Style::default().fg(TEXT_PRIMARY)),
+        Span::styled(
+            format!("Scroll ({}/{})", confirm.scroll_offset + 1, confirm.max_scroll + 1),
+            Style::default().fg(TEXT_DIM),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(footer_line).alignment(Alignment::Right), inner_chunks[3]);
 }
 
 // ── 7. Chat Stream & Markdown Formatting (OpenCode Parity) ───────────────────

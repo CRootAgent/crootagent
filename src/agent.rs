@@ -7,11 +7,25 @@ use std::sync::Arc;
 
 use crate::config::Config;
 use crate::db::Database;
-use crate::diff::DiffViewer;
+use crate::diff::{DiffLineKind, DiffPreviewLine, DiffViewer};
 use crate::document::DocumentEngine;
 use crate::provider::{FailoverInfo, LlmProvider};
 use crate::session::{ChatMessage, Session, SessionStore};
 use crate::tools::ToolRegistry;
+
+#[derive(Debug, Clone)]
+pub struct ToolConfirmRequest {
+    pub tool_name: String,
+    pub target_path: Option<String>,
+    pub summary: String,
+    pub diff_lines: Vec<DiffPreviewLine>,
+}
+
+pub type ConfirmCallback = Arc<
+    dyn Fn(ToolConfirmRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Debug, Clone)]
 pub struct StepOutcome {
@@ -27,6 +41,8 @@ pub struct Agent {
     pub auto_confirm: bool,
     pub db: Option<Arc<std::sync::Mutex<Database>>>,
     pub quiet: bool,
+    pub confirm_handler: Option<ConfirmCallback>,
+    pub persist_session: bool,
 }
 
 impl Clone for Agent {
@@ -38,6 +54,8 @@ impl Clone for Agent {
             auto_confirm: self.auto_confirm,
             db: self.db.clone(),
             quiet: self.quiet,
+            confirm_handler: self.confirm_handler.clone(),
+            persist_session: self.persist_session,
         }
     }
 }
@@ -75,6 +93,8 @@ impl Agent {
             auto_confirm,
             db,
             quiet,
+            confirm_handler: None,
+            persist_session: true,
         }
     }
 
@@ -187,13 +207,16 @@ Aturan kerja utama:
         let mut user_msg = ChatMessage::user(final_prompt);
         user_msg.mode = Some(mode.to_string());
         session.messages.push(user_msg);
-        SessionStore::save(session)?;
+        if self.persist_session {
+            SessionStore::save(session)?;
+        }
 
         let mut iterations = 0;
         let max_iter = self.config.max_iterations;
         let mut final_response = String::new();
         let mut last_model_used = self.provider.model().to_string();
         let mut last_failover: Option<FailoverInfo> = None;
+        let mut executed_actions: Vec<String> = Vec::new();
 
         if !self.quiet {
             println!(
@@ -249,7 +272,9 @@ Aturan kerja utama:
             );
             assistant_msg.mode = Some(mode.to_string());
             session.messages.push(assistant_msg);
+            if self.persist_session {
             SessionStore::save(session)?;
+        }
 
             // If no tool calls, conversation turn is done
             let tool_calls = match response.tool_calls {
@@ -276,7 +301,11 @@ Aturan kerja utama:
                 // Human-In-The-Loop confirmation check with Diff Preview for file modifications
                 let mut allow = true;
                 if is_destructive && !self.auto_confirm {
-                    if call.name == "write_file" {
+                    if let Some(handler) = &self.confirm_handler {
+                        if let Some(req) = Self::build_confirm_request(&call.name, &parsed_args) {
+                            allow = handler(req).await;
+                        }
+                    } else if call.name == "write_file" {
                         if let (Some(path_str), Some(new_content)) = (
                             parsed_args.get("path").and_then(|v| v.as_str()),
                             parsed_args.get("content").and_then(|v| v.as_str()),
@@ -308,8 +337,18 @@ Aturan kerja utama:
                 let tool_output = if allow {
                     match self.tools.execute(&call.name, &parsed_args).await {
                         Ok(res) => {
-                            let preview = if res.len() > 300 {
-                                format!("{} ... ({} byte)", &res[..300], res.len())
+                            let action_label = if let Some(p) = parsed_args.get("path").and_then(|v| v.as_str()) {
+                                format!("{} `{}`", call.name, p)
+                            } else if let Some(cmd) = parsed_args.get("command").and_then(|v| v.as_str()) {
+                                format!("{} `{}`", call.name, cmd)
+                            } else {
+                                call.name.clone()
+                            };
+                            executed_actions.push(action_label);
+
+                            let preview = if res.chars().count() > 300 {
+                                let truncated: String = res.chars().take(300).collect();
+                                format!("{} ... ({} byte)", truncated, res.len())
                             } else {
                                 res.clone()
                             };
@@ -341,7 +380,9 @@ Aturan kerja utama:
                 session
                     .messages
                     .push(ChatMessage::tool_response(call.id, tool_output));
-                SessionStore::save(session)?;
+                if self.persist_session {
+            SessionStore::save(session)?;
+        }
             }
         }
 
@@ -354,10 +395,93 @@ Aturan kerja utama:
             }
         }
 
+        if final_response.trim().is_empty() && !executed_actions.is_empty() {
+            final_response = format!("✔ Selesai menjalankan:\n• {}", executed_actions.join("\n• "));
+        }
+
         Ok(StepOutcome {
             reply: final_response,
             model_used: last_model_used,
             failover: last_failover,
+        })
+    }
+
+    fn build_confirm_request(tool_name: &str, parsed_args: &serde_json::Value) -> Option<ToolConfirmRequest> {
+        match tool_name {
+            "write_file" => {
+                if let (Some(path_str), Some(new_content)) = (
+                    parsed_args.get("path").and_then(|v| v.as_str()),
+                    parsed_args.get("content").and_then(|v| v.as_str()),
+                ) {
+                    let path = Path::new(path_str);
+                    let old_content = fs::read_to_string(path).unwrap_or_default();
+                    if old_content == new_content {
+                        return None;
+                    }
+                    let diff_lines = DiffViewer::build_diff_lines(path, &old_content, new_content);
+                    return Some(ToolConfirmRequest {
+                        tool_name: tool_name.to_string(),
+                        target_path: Some(path_str.to_string()),
+                        summary: format!("Tulis / buat berkas '{}'", path_str),
+                        diff_lines,
+                    });
+                }
+            }
+            "edit_file" => {
+                if let (Some(path_str), Some(target), Some(replacement)) = (
+                    parsed_args.get("path").and_then(|v| v.as_str()),
+                    parsed_args.get("target").and_then(|v| v.as_str()),
+                    parsed_args.get("replacement").and_then(|v| v.as_str()),
+                ) {
+                    let path = Path::new(path_str);
+                    let old_content = fs::read_to_string(path).unwrap_or_default();
+                    let new_content = old_content.replace(target, replacement);
+                    if old_content == new_content {
+                        return None;
+                    }
+                    let diff_lines = DiffViewer::build_diff_lines(path, &old_content, &new_content);
+                    return Some(ToolConfirmRequest {
+                        tool_name: tool_name.to_string(),
+                        target_path: Some(path_str.to_string()),
+                        summary: format!("Edit berkas '{}'", path_str),
+                        diff_lines,
+                    });
+                }
+            }
+            "run_command" => {
+                let cmd = parsed_args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<perintah>");
+                let cwd = parsed_args.get("cwd").and_then(|v| v.as_str());
+                let mut diff_lines = vec![DiffPreviewLine {
+                    kind: DiffLineKind::Info,
+                    text: format!("$ {}", cmd),
+                }];
+                if let Some(dir) = cwd {
+                    diff_lines.push(DiffPreviewLine {
+                        kind: DiffLineKind::Context,
+                        text: format!("cwd: {}", dir),
+                    });
+                }
+                return Some(ToolConfirmRequest {
+                    tool_name: tool_name.to_string(),
+                    target_path: Some(cmd.to_string()),
+                    summary: format!("Jalankan perintah terminal: {}", cmd),
+                    diff_lines,
+                });
+            }
+            _ => {}
+        }
+
+        Some(ToolConfirmRequest {
+            tool_name: tool_name.to_string(),
+            target_path: None,
+            summary: format!("Izinkan eksekusi perkakas '{}'", tool_name),
+            diff_lines: vec![DiffPreviewLine {
+                kind: DiffLineKind::Context,
+                text: parsed_args.to_string(),
+            }],
         })
     }
 
