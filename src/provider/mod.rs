@@ -7,8 +7,128 @@ use async_trait::async_trait;
 use std::sync::Arc;
 
 use crate::config::Config;
-use crate::session::{ChatMessage, ToolCall};
+use crate::media::{MediaEngine, MediaKind, INLINE_MEDIA_MAX_BYTES};
+use crate::session::{ChatMessage, MediaAttachment, ToolCall};
 use crate::tools::ToolDefinition;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+pub fn provider_supports_video(provider: &str) -> bool {
+    matches!(Config::canonical_provider_name(provider).as_str(), "gemini" | "google")
+}
+
+pub fn provider_supports_vision(provider: &str, model: &str) -> bool {
+    let p = Config::canonical_provider_name(provider);
+    let m = model.to_lowercase();
+    match p.as_str() {
+        "gemini" | "google" | "anthropic" | "claude" => true,
+        "openai" => !(m.contains("gpt-3.5") || m.starts_with("o1-mini") || m.starts_with("o3-mini") || m == "o1-preview"),
+        "github" => m.contains("gpt-4o") || m.contains("vision") || m.contains("phi-3.5-vision"),
+        "groq" => m.contains("vision") || m.contains("llama-4") || m.contains("scout") || m.contains("maverick"),
+        "mistral" => m.contains("pixtral") || m.contains("small-3.1") || m.contains("mistral-small-latest"),
+        "openrouter" => {
+            m.contains("vision")
+                || m.contains("vl")
+                || m.contains("gemini")
+                || m.contains("claude")
+                || m.contains("gpt-4o")
+                || m.contains("gpt-4.1")
+                || m.contains("gemma-3")
+                || m.contains("gemma-4")
+                || m.contains("llama-4")
+        }
+        "ollama" => {
+            m.contains("llava")
+                || m.contains("vl")
+                || m.contains("vision")
+                || m.contains("minicpm-v")
+                || m.contains("gemma3")
+                || m.contains("gemma4")
+                || m.contains("llama4")
+        }
+        _ => m.contains("vision") || m.contains("-vl") || m.contains("gpt-4o") || m.contains("gemini") || m.contains("claude"),
+    }
+}
+
+pub fn format_attachment_summary(att: &MediaAttachment) -> String {
+    if let Some(ref meta) = att.metadata {
+        format!("[Lampiran Media ({}): {}]", meta.kind, meta.summary_line())
+    } else {
+        format!(
+            "[Lampiran Media ({}): {} ({})]",
+            att.kind, att.path, att.mime_type
+        )
+    }
+}
+
+pub fn extract_video_frames_temp(path: &Path, count: usize) -> Option<(PathBuf, Vec<PathBuf>)> {
+    if !MediaEngine::has_ffmpeg() || !path.exists() {
+        return None;
+    }
+    let tmp_dir = std::env::temp_dir().join(format!("lontar_frames_{}", Uuid::new_v4()));
+    match MediaEngine::extract_video_keyframes(path, count, &tmp_dir) {
+        Ok(frames) if !frames.is_empty() => Some((tmp_dir, frames)),
+        _ => {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            None
+        }
+    }
+}
+
+pub fn extract_video_keyframes_cached_b64(path: &Path, count: usize) -> Option<Vec<String>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::UNIX_EPOCH;
+
+    type KeyframeCache = Mutex<HashMap<(String, u64, u128, usize), Vec<String>>>;
+    static CACHE: OnceLock<KeyframeCache> = OnceLock::new();
+
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let canon = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+    let cache_key = (canon, meta.len(), mtime_nanos, count);
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            return Some(hit.clone());
+        }
+    }
+
+    let (tmp_dir, frames) = extract_video_frames_temp(path, count)?;
+    let encoded: Vec<String> = frames
+        .iter()
+        .filter_map(|f| inline_image_base64(f))
+        .collect();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    if encoded.is_empty() {
+        return None;
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(cache_key, encoded.clone());
+    }
+    Some(encoded)
+}
+
+pub fn inline_image_base64(path: &Path) -> Option<String> {
+    MediaEngine::encode_file_base64(path, INLINE_MEDIA_MAX_BYTES).ok()
+}
+
+pub fn attachment_kind_label(kind: MediaKind) -> &'static str {
+    kind.as_str()
+}
 
 pub use anthropic::AnthropicProvider;
 pub use gemini::GeminiProvider;
@@ -24,13 +144,56 @@ pub struct FailoverInfo {
     pub discovered_models: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+/// Separate `<think>...</think>` blocks returned inside `content` into structured `reasoning`.
+pub fn split_think_blocks(raw: &str) -> (Option<String>, String) {
+    let mut current = raw;
+    let mut thoughts = Vec::new();
+    let mut visible = String::new();
+
+    while let Some(start) = current.find("<think>") {
+        visible.push_str(&current[..start]);
+        let after_open = &current[start + "<think>".len()..];
+        if let Some(end) = after_open.find("</think>") {
+            let thought = after_open[..end].trim();
+            if !thought.is_empty() {
+                thoughts.push(thought.to_string());
+            }
+            current = &after_open[end + "</think>".len()..];
+        } else {
+            let thought = after_open.trim();
+            if !thought.is_empty() {
+                thoughts.push(thought.to_string());
+            }
+            current = "";
+            break;
+        }
+    }
+    visible.push_str(current);
+
+    let reasoning = if thoughts.is_empty() {
+        None
+    } else {
+        Some(thoughts.join("\n\n"))
+    };
+    (reasoning, visible.trim().to_string())
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderResponse {
     pub content: Option<String>,
+    pub reasoning: Option<String>,
     pub tool_calls: Option<Vec<ToolCall>>,
     pub model_name: String,
     #[allow(dead_code)]
     pub finish_reason: Option<String>,
+    pub usage: Option<TokenUsage>,
     pub failover: Option<FailoverInfo>,
 }
 
@@ -135,18 +298,6 @@ pub fn create_provider(
 ) -> Result<Arc<dyn LlmProvider>> {
     let p = Config::canonical_provider_name(provider_name);
     match p.as_str() {
-        "lontar-free" => {
-            let model = model_override
-                .map(|m| m.to_string())
-                .unwrap_or_else(|| config.lontar_free_model.clone());
-            let base_url = "https://text.pollinations.ai/openai".to_string();
-            Ok(Arc::new(OpenAiProvider::new(
-                "lontar-free",
-                "anonymous".to_string(),
-                model,
-                base_url,
-            )))
-        }
         "groq" => {
             let api_key = config
                 .groq_api_key
@@ -314,6 +465,29 @@ pub fn create_provider(
     }
 }
 
+pub fn parse_remote_models_json(json_val: &serde_json::Value) -> Vec<String> {
+    let mut models = Vec::new();
+    if let Some(data) = json_val.get("data").and_then(|d| d.as_array()) {
+        for item in data {
+            if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
+                models.push(id.to_string());
+            }
+        }
+    } else if let Some(output) = json_val.get("output").and_then(|o| o.as_array()) {
+        for item in output {
+            if let Some(id) = item.get("modelId").and_then(|i| i.as_str()) {
+                models.push(id.to_string());
+            }
+        }
+    }
+    models
+}
+
+fn is_html_body(body: &str) -> bool {
+    let lower = body.trim_start().to_lowercase();
+    lower.starts_with("<!doctype") || lower.starts_with("<html") || lower.contains("<title>")
+}
+
 pub async fn fetch_remote_models(
     provider_name: &str,
     base_url: Option<&str>,
@@ -326,8 +500,13 @@ pub async fn fetch_remote_models(
     let p = provider_name.to_lowercase();
     if p == "gemini" || p == "google" {
         let key = api_key.ok_or_else(|| anyhow!("API key Gemini diperlukan untuk mengambil daftar model"))?;
-        let url = format!("https://generativelanguage.googleapis.com/v1beta/models?key={}", key);
-        let res = client.get(&url).send().await?;
+        let url = "https://generativelanguage.googleapis.com/v1beta/models";
+        let res = client
+            .get(url)
+            .header("x-goog-api-key", key)
+            .send()
+            .await
+            .map_err(|e| anyhow!("Gagal menghubungi API Gemini: {}", e.without_url()))?;
         if !res.status().is_success() {
             let err_txt = res.text().await.unwrap_or_default();
             bail!("Gagal memanggil API Gemini: {}", err_txt);
@@ -350,34 +529,77 @@ pub async fn fetch_remote_models(
         return Ok(models);
     }
 
-    // OpenAI-compatible /models endpoint
+    // OpenAI-compatible (or Bytez native) /models endpoint
     let base = base_url.unwrap_or("https://api.openai.com/v1");
-    let mut url = base.trim_end_matches('/').to_string();
-    if !url.ends_with("/models") {
-        url.push_str("/models");
-    }
-
-    let mut req = client.get(&url);
-    if let Some(key) = api_key {
-        if !key.is_empty() && key != "anonymous" && key != "ollama" {
-            req = req.header("Authorization", format!("Bearer {}", key));
+    let is_bytez = p == "bytez" || base.to_lowercase().contains("api.bytez.com");
+    let url = if is_bytez {
+        if let Some(b) = base_url.filter(|u| !u.contains("api.bytez.com")) {
+            format!("{}/models", b.trim_end_matches('/'))
+        } else {
+            "https://api.bytez.com/models/v2/list/models?task=chat".to_string()
         }
-    }
+    } else {
+        let mut u = base.trim_end_matches('/').to_string();
+        if !u.ends_with("/models") {
+            u.push_str("/models");
+        }
+        u
+    };
 
-    let res = req.send().await?;
-    if !res.status().is_success() {
-        let err_txt = res.text().await.unwrap_or_default();
-        bail!("Gagal memanggil endpoint /models provider {}: {}", provider_name, err_txt);
-    }
-
-    let json_val: serde_json::Value = res.json().await?;
-    let mut models = Vec::new();
-    if let Some(data) = json_val.get("data").and_then(|d| d.as_array()) {
-        for item in data {
-            if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
-                models.push(id.to_string());
+    let build_auth_req = |raw_bearer: bool| {
+        let mut req = client.get(&url);
+        if let Some(key) = api_key {
+            if !key.is_empty() && key != "anonymous" && key != "ollama" {
+                let header_val = if raw_bearer {
+                    format!("Bearer {}", key)
+                } else {
+                    key.to_string()
+                };
+                req = req.header("Authorization", header_val);
             }
         }
+        req
+    };
+
+    // Bytez /list/models uses raw `Authorization: <key>`, while OpenAI-compatible uses `Bearer <key>`
+    let mut res = build_auth_req(!is_bytez).send().await?;
+    if is_bytez && res.status().as_u16() == 401 {
+        res = build_auth_req(true).send().await?;
     }
-    Ok(models)
+
+    let status = res.status();
+    let body_txt = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        if is_html_body(&body_txt) {
+            if status.as_u16() == 404 {
+                bail!(
+                    "Provider {} tidak menyediakan endpoint listing `/models` (HTTP 404), namun endpoint chat tetap bisa dipakai dengan `/model {} <model_id>`.",
+                    provider_name,
+                    provider_name
+                );
+            }
+            bail!(
+                "Provider {} mengembalikan halaman web HTML (HTTP {}), bukan JSON API OpenAI-compatible. Periksa Base URL — gunakan URL endpoint SDK/API, bukan URL halaman web.",
+                provider_name,
+                status.as_u16()
+            );
+        }
+        bail!(
+            "Provider {} gagal memanggil /models (HTTP {}): {}",
+            provider_name,
+            status.as_u16(),
+            body_txt
+        );
+    }
+
+    if is_html_body(&body_txt) {
+        bail!(
+            "Provider {} mengembalikan halaman web HTML (HTTP {}), bukan JSON API OpenAI-compatible. Periksa Base URL — gunakan URL endpoint SDK/API, bukan URL halaman web.",
+            provider_name,
+            status.as_u16()
+        );
+    }
+
+    let json_val: serde_json::Value = serde_json::from_str(&body_txt)?;
+    Ok(parse_remote_models_json(&json_val))
 }

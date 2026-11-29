@@ -7,13 +7,13 @@ use tempfile::tempdir;
 
 #[test]
 fn test_supported_providers_list() {
-    assert_eq!(SUPPORTED_PROVIDERS.len(), 11);
+    assert_eq!(SUPPORTED_PROVIDERS.len(), 10);
 
     let free_providers: Vec<_> = SUPPORTED_PROVIDERS.iter().filter(|p| p.is_free).collect();
-    assert_eq!(free_providers.len(), 9);
+    assert_eq!(free_providers.len(), 8);
 
     let ids: Vec<&str> = free_providers.iter().map(|p| p.id).collect();
-    assert!(ids.contains(&"lontar-free"));
+    assert!(!ids.contains(&"lontar-free"));
     assert!(ids.contains(&"groq"));
     assert!(ids.contains(&"gemini"));
     assert!(ids.contains(&"openrouter"));
@@ -71,6 +71,12 @@ fn test_format_api_error_simplification() {
     let raw_403 = "HTTP 403: permission_denied country, region, or territory not supported";
     let formatted_403 = format_api_error(raw_403);
     assert!(formatted_403.contains("Wilayah/negara tidak didukung"));
+
+    // Explicit provider error mentioning "google" in body must NOT misattribute to Gemini
+    let raw_bytez_html = "Provider bytez mengembalikan halaman web HTML (HTTP 401), bukan JSON API. Pastikan Base URL benar. <!-- google login -->";
+    let formatted_bytez = format_api_error(raw_bytez_html);
+    assert!(!formatted_bytez.contains("Gemini"), "Must not blame Gemini: {}", formatted_bytez);
+    assert!(formatted_bytez.contains("HTML") || formatted_bytez.contains("Base URL"));
 }
 
 #[test]
@@ -119,6 +125,53 @@ fn test_provider_guide_content() {
     assert!(deepseek_guide.contains("deepseek-v4-pro"));
     assert!(deepseek_guide.contains("deepseek-reasoner"));
     assert!(deepseek_guide.contains("platform.deepseek.com"));
+
+    let url_guide = get_provider_guide(Some("url"));
+    assert!(url_guide.contains("router.huggingface.co/v1"));
+    assert!(url_guide.contains("api.bytez.com/models/v2/openai/v1"));
+}
+
+#[test]
+fn test_custom_provider_presets_and_base_url_normalization() {
+    use lontar::config::Config;
+
+    let hf = Config::preset_provider("huggingface").expect("huggingface preset must exist");
+    assert_eq!(hf.base_url, "https://router.huggingface.co/v1");
+    let bytez = Config::preset_provider("bytez").expect("bytez preset must exist");
+    assert_eq!(bytez.base_url, "https://api.bytez.com/models/v2/openai/v1");
+
+    // Trailing /chat/completions or /models gets stripped cleanly
+    assert_eq!(
+        Config::normalize_custom_base_url("https://router.huggingface.co/v1/chat/completions/"),
+        "https://router.huggingface.co/v1"
+    );
+    assert_eq!(
+        Config::normalize_custom_base_url("https://api.bytez.com/models/v2/openai/v1/models"),
+        "https://api.bytez.com/models/v2/openai/v1"
+    );
+
+    // Dashboard web links are flagged
+    assert!(Config::looks_like_dashboard_url("https://bytez.com/api/key"));
+    assert!(Config::looks_like_dashboard_url("https://openrouter.ai/settings/keys"));
+    assert!(!Config::looks_like_dashboard_url("https://api.bytez.com/models/v2/openai/v1"));
+    assert!(!Config::looks_like_dashboard_url("https://router.huggingface.co/v1"));
+
+    // Bytez native /list/models JSON & OpenAI /models JSON both parse cleanly
+    use lontar::provider::parse_remote_models_json;
+    let bytez_json = serde_json::json!({
+        "error": null,
+        "output": [
+            { "modelId": "Qwen/Qwen3-4B", "task": "chat" },
+            { "modelId": "meta-llama/Llama-3.1-8B-Instruct", "task": "chat" }
+        ]
+    });
+    assert_eq!(
+        parse_remote_models_json(&bytez_json),
+        vec![
+            "Qwen/Qwen3-4B".to_string(),
+            "meta-llama/Llama-3.1-8B-Instruct".to_string()
+        ]
+    );
 }
 
 #[test]
@@ -174,7 +227,7 @@ fn test_failover_classification_and_candidate_order() {
     // 1. Same-provider alternate models (unless account 402 exhausted)
     // 2. Custom providers (cerebras, z.ai)
     // 3. Configured built-in providers (gemini, deepseek, ...)
-    // 4. lontar-free & ollama last resort
+    // 4. ollama last resort (never lontar-free)
     let mut cfg = Config::default();
     cfg.deepseek_api_key = Some("sk-ds".to_string());
     cfg.gemini_api_key = Some("AIza-gem".to_string());
@@ -185,12 +238,11 @@ fn test_failover_classification_and_candidate_order() {
     // First candidates should be alternate deepseek models
     assert_eq!(rate_limit_candidates[0].0, "deepseek");
     assert_ne!(rate_limit_candidates[0].1, "deepseek-flash");
-    // Custom & built-in providers with keys must come BEFORE lontar-free
+    // Custom & built-in providers with keys must be present, and lontar-free must NEVER be included
     let pos_zai = rate_limit_candidates.iter().position(|(p, _)| p == "z.ai").unwrap();
     let pos_gem = rate_limit_candidates.iter().position(|(p, _)| p == "gemini").unwrap();
-    let pos_free = rate_limit_candidates.iter().position(|(p, _)| p == "lontar-free").unwrap();
-    assert!(pos_zai < pos_free);
-    assert!(pos_gem < pos_free);
+    assert!(pos_zai < pos_gem);
+    assert!(!rate_limit_candidates.iter().any(|(p, _)| p == "lontar-free"));
 
     // On 402 insufficient balance, skip same-provider deepseek models and jump straight to other providers
     let balance_candidates = router.build_candidates("HTTP 402 Insufficient Balance");
@@ -312,4 +364,123 @@ fn test_filter_non_chat_and_pick_preferred_model() {
         "openai/gpt-oss-120b".to_string(),
     ]);
     assert_eq!(preferred.as_deref(), Some("openai/gpt-oss-120b"));
+}
+
+#[test]
+fn test_health_registry_and_split_think_blocks() {
+    use lontar::provider::{split_think_blocks, TokenUsage};
+    use lontar::router::{EndpointHealthState, HealthRegistry};
+
+    let mut reg = HealthRegistry::default();
+    reg.record_success(
+        "groq",
+        "openai/gpt-oss-120b",
+        Some(&TokenUsage {
+            prompt_tokens: 120,
+            completion_tokens: 80,
+            total_tokens: 200,
+        }),
+    );
+    assert_eq!(
+        reg.status_for("groq", "openai/gpt-oss-120b"),
+        Some(EndpointHealthState::Ready)
+    );
+
+    reg.record_failure("gemini", "gemini-3.5-flash", "HTTP 429 quota exceeded");
+    assert_eq!(
+        reg.status_for("gemini", "gemini-3.5-flash"),
+        Some(EndpointHealthState::QuotaExhausted)
+    );
+
+    reg.record_failure("openai", "gpt-bad", "HTTP 404 model_not_found");
+    assert_eq!(
+        reg.status_for("openai", "gpt-bad"),
+        Some(EndpointHealthState::Unavailable)
+    );
+
+    reg.record_failure("deepseek", "deepseek-flash", "HTTP 401 Unauthorized");
+    assert_eq!(
+        reg.status_for("deepseek", "deepseek-flash"),
+        Some(EndpointHealthState::AuthError)
+    );
+
+    let totals = reg.totals();
+    assert_eq!(totals.prompt_tokens, 120);
+    assert_eq!(totals.completion_tokens, 80);
+    assert_eq!(totals.total_tokens, 200);
+
+    let (reasoning, answer) =
+        split_think_blocks("<think>Analisa langkah 1\nLangkah 2</think>Ringkasan akhir.");
+    assert_eq!(reasoning.as_deref(), Some("Analisa langkah 1\nLangkah 2"));
+    assert_eq!(answer, "Ringkasan akhir.");
+}
+
+#[test]
+fn test_quoted_at_mention_and_skills_loading() {
+    let dir = tempdir().unwrap();
+    let spaced = dir.path().join("catatan rapat.txt");
+    fs::write(&spaced, "Isi catatan rapat penting").unwrap();
+
+    let prompt = format!("Rangkum @\"{}\"", spaced.to_string_lossy());
+    let processed = Agent::process_inline_mentions(&prompt);
+    assert!(processed.contains("Konten File"));
+    assert!(processed.contains("Isi catatan rapat penting"));
+
+    let skills = lontar::skills::load_all_skills();
+    assert!(skills.iter().any(|s| s.name == "web-examine"));
+    assert!(skills.iter().any(|s| s.name == "lontar-self"));
+}
+
+#[test]
+fn test_third_party_skill_install_discovery_and_modes() {
+    use lontar::config::{Config, SkillActivation};
+    use lontar::skills::{
+        build_skill_prompt_payload, install_skills_from_dir_into, load_skills_from_dir,
+    };
+
+    let src_repo = tempdir().unwrap();
+    let nested_skill = src_repo.path().join(".claude").join("skills").join("ui-ux-pro-max");
+    fs::create_dir_all(nested_skill.join("scripts")).unwrap();
+    fs::create_dir_all(nested_skill.join("data")).unwrap();
+    fs::write(
+        nested_skill.join("SKILL.md"),
+        "---\nname: ui-ux-pro-max\ndescription: UI/UX design system intelligence\n---\nRun python3 scripts/search.py before designing.",
+    )
+    .unwrap();
+    fs::write(nested_skill.join("scripts").join("search.py"), "print('ok')\n").unwrap();
+    fs::write(nested_skill.join("data").join("styles.csv"), "style\nminimalism\n").unwrap();
+
+    // Also place a duplicate mirrored copy under `cli/assets` to ensure `.claude/skills` priority wins cleanly
+    let dup = src_repo.path().join("cli").join("assets").join("ui-ux-pro-max");
+    fs::create_dir_all(&dup).unwrap();
+    fs::write(dup.join("SKILL.md"), "---\nname: ui-ux-pro-max\n---\nDuplicate").unwrap();
+
+    let dest_root = tempdir().unwrap();
+    let mut cfg = Config::default();
+    let outcomes = install_skills_from_dir_into(
+        src_repo.path(),
+        dest_root.path(),
+        SkillActivation::Manual,
+        &mut cfg,
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].name, "ui-ux-pro-max");
+    assert_eq!(outcomes[0].mode, SkillActivation::Manual);
+    assert!(outcomes[0].has_scripts);
+    assert!(outcomes[0].install_dir.join("scripts").join("search.py").exists());
+    assert!(outcomes[0].install_dir.join("data").join("styles.csv").exists());
+    assert_eq!(cfg.get_skill_mode("ui-ux-pro-max"), SkillActivation::Manual);
+
+    // Load from isolated dest_root and verify base_dir + prompt payload
+    let mut loaded = Vec::new();
+    load_skills_from_dir(dest_root.path().to_path_buf(), "global", &mut loaded);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].base_dir.as_deref(), Some(outcomes[0].install_dir.as_path()));
+    let payload = build_skill_prompt_payload(&loaded[0], "Buat dashboard keuangan");
+    assert!(payload.contains("[SKILL AKTIF: ui-ux-pro-max]"));
+    assert!(payload.contains("Skill Directory:"));
+    assert!(payload.contains("scripts/search.py"));
 }

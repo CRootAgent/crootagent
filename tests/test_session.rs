@@ -1,4 +1,4 @@
-use lontar::session::{ChatMessage, Session, ToolCall};
+use lontar::session::{ChatMessage, Session, SessionStore, ToolCall};
 
 #[test]
 fn test_chat_message_creation() {
@@ -50,4 +50,44 @@ fn test_session_serialization() {
     assert_eq!(deserialized.id, "test-sess-123");
     assert_eq!(deserialized.name, "Test Session");
     assert_eq!(deserialized.messages.len(), 2);
+}
+
+#[test]
+fn test_session_placeholder_and_title_summarization() {
+    assert!(SessionStore::is_unnamed_or_code(""));
+    assert!(SessionStore::is_unnamed_or_code("   "));
+    assert!(SessionStore::is_unnamed_or_code("Session-a1b2c3d4"));
+    assert!(!SessionStore::is_unnamed_or_code("Buat Aplikasi Keuangan"));
+
+    assert_eq!(SessionStore::display_name(""), "(Sesi Baru - menanti prompt)");
+    assert_eq!(SessionStore::display_name("Session-1234abcd"), "(Sesi Baru - menanti prompt)");
+    assert_eq!(SessionStore::display_name("Riset Rust CLI"), "Riset Rust CLI");
+
+    // Short prompt -> clean capitalized title
+    assert_eq!(
+        SessionStore::summarize_title_from_prompt("buat app keuangan"),
+        "Buat app keuangan"
+    );
+
+    // Long prompt -> condensed to <= 7 words / 46 chars with ellipsis
+    let long = SessionStore::summarize_title_from_prompt(
+        "Tolong buatkan aplikasi manajemen keuangan pribadi lengkap dengan dashboard grafik laporan bulanan dan export csv"
+    );
+    assert!(long.ends_with('…'));
+    assert!(long.chars().count() <= 47);
+
+    // @file and /skill prefix cleanup
+    assert_eq!(
+        SessionStore::summarize_title_from_prompt("analisa @crootagent/src/main.rs ini"),
+        "Analisa main.rs ini"
+    );
+    assert_eq!(
+        SessionStore::summarize_title_from_prompt("/skill web-examine riset tentang croot.js"),
+        "Riset tentang croot.js"
+    );
+
+    // System prompt instructs model to confirm with numbered options instead of assuming
+    let sys_prompt = lontar::agent::Agent::default_system_prompt();
+    assert!(sys_prompt.contains("Jangan asal membuat asumsi"));
+    assert!(sys_prompt.contains("opsi pilihan bernomor"));
 }

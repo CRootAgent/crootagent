@@ -1,16 +1,142 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use colored::Colorize;
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
 use crate::provider::{
-    create_provider, fetch_remote_models, is_likely_chat_model, rank_chat_models, FailoverInfo,
-    LlmProvider, ProviderResponse,
+    create_provider, fetch_remote_models, is_likely_chat_model, provider_supports_video,
+    provider_supports_vision, rank_chat_models, FailoverInfo, LlmProvider, ProviderResponse,
+    TokenUsage,
 };
 use crate::session::ChatMessage;
 use crate::tools::ToolDefinition;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointHealthState {
+    Ready,
+    QuotaExhausted,
+    Unavailable,
+    AuthError,
+    NetworkError,
+}
+
+impl EndpointHealthState {
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Ready => "● Tersedia",
+            Self::QuotaExhausted => "⚠ Limit/Habis",
+            Self::Unavailable => "✖ Model 404",
+            Self::AuthError => "✖ Key Invalid",
+            Self::NetworkError => "⚠ Gangguan",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelHealthEntry {
+    pub provider: String,
+    pub model: String,
+    pub state: EndpointHealthState,
+    pub last_message: Option<String>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub requests: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct HealthRegistry {
+    pub entries: HashMap<(String, String), ModelHealthEntry>,
+}
+
+impl HealthRegistry {
+    pub fn record_success(&mut self, provider: &str, model: &str, usage: Option<&TokenUsage>) {
+        let key = (Config::canonical_provider_name(provider), model.trim().to_string());
+        let entry = self.entries.entry(key.clone()).or_insert_with(|| ModelHealthEntry {
+            provider: key.0,
+            model: key.1,
+            state: EndpointHealthState::Ready,
+            last_message: None,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            requests: 0,
+        });
+        entry.state = EndpointHealthState::Ready;
+        entry.last_message = Some("OK".to_string());
+        entry.requests += 1;
+        if let Some(u) = usage {
+            entry.prompt_tokens += u.prompt_tokens;
+            entry.completion_tokens += u.completion_tokens;
+            entry.total_tokens += u.total_tokens;
+        }
+    }
+
+    pub fn record_failure(&mut self, provider: &str, model: &str, err_msg: &str) {
+        let state = classify_health_error(err_msg);
+        let key = (Config::canonical_provider_name(provider), model.trim().to_string());
+        let entry = self.entries.entry(key.clone()).or_insert_with(|| ModelHealthEntry {
+            provider: key.0,
+            model: key.1,
+            state: state.clone(),
+            last_message: None,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            requests: 0,
+        });
+        entry.state = state;
+        let compact: String = err_msg.chars().take(90).collect();
+        entry.last_message = Some(compact);
+        entry.requests += 1;
+    }
+
+    pub fn status_for(&self, provider: &str, model: &str) -> Option<EndpointHealthState> {
+        let key = (Config::canonical_provider_name(provider), model.trim().to_string());
+        self.entries.get(&key).map(|e| e.state.clone())
+    }
+
+    pub fn totals(&self) -> TokenUsage {
+        let mut sum = TokenUsage::default();
+        for e in self.entries.values() {
+            sum.prompt_tokens += e.prompt_tokens;
+            sum.completion_tokens += e.completion_tokens;
+            sum.total_tokens += e.total_tokens;
+        }
+        sum
+    }
+
+    pub fn snapshot(&self) -> Vec<ModelHealthEntry> {
+        let mut list: Vec<ModelHealthEntry> = self.entries.values().cloned().collect();
+        list.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.model.cmp(&b.model)));
+        list
+    }
+}
+
+pub fn classify_health_error(err_msg: &str) -> EndpointHealthState {
+    let lower = err_msg.to_lowercase();
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("api key")
+        || lower.contains("belum diset")
+    {
+        EndpointHealthState::AuthError
+    } else if is_model_unavailable_error(err_msg) {
+        EndpointHealthState::Unavailable
+    } else if is_account_exhausted_error(err_msg)
+        || lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("quota")
+        || lower.contains("exhausted")
+    {
+        EndpointHealthState::QuotaExhausted
+    } else {
+        EndpointHealthState::NetworkError
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ProviderSpec {
@@ -23,14 +149,6 @@ pub struct ProviderSpec {
 }
 
 pub const SUPPORTED_PROVIDERS: &[ProviderSpec] = &[
-    ProviderSpec {
-        id: "lontar-free",
-        display_name: "Lontar Free AI (Zero-Config · Siap Pakai)",
-        default_model: "openai-fast",
-        is_free: true,
-        env_var: "NONE",
-        base_url: "https://text.pollinations.ai/openai",
-    },
     ProviderSpec {
         id: "groq",
         display_name: "Groq Cloud (Fast Llama 3.3 70B)",
@@ -233,7 +351,6 @@ pub fn fallback_models_for_provider(provider: &str, current_model: &str) -> Vec<
         "sambanova" => &["Meta-Llama-3.3-70B-Instruct", "Qwen2.5-72B-Instruct"],
         "cerebras" => &["llama3.3-70b", "llama-3.3-70b", "llama3.1-8b"],
         "mistral" => &["mistral-small-latest", "mistral-nemo"],
-        "lontar-free" => &["openai-fast", "deepseek", "openai"],
         _ => &[],
     };
 
@@ -276,10 +393,20 @@ pub struct LlmRouter {
     primary_name: String,
     config: Config,
     pub quiet: bool,
+    pub health: Arc<Mutex<HealthRegistry>>,
 }
 
 impl LlmRouter {
     pub fn new(provider_name: &str, model_override: Option<&str>, config: &Config) -> Result<Self> {
+        Self::with_health(provider_name, model_override, config, Arc::new(Mutex::new(HealthRegistry::default())))
+    }
+
+    pub fn with_health(
+        provider_name: &str,
+        model_override: Option<&str>,
+        config: &Config,
+        health: Arc<Mutex<HealthRegistry>>,
+    ) -> Result<Self> {
         let canonical = Config::canonical_provider_name(provider_name);
         let model = model_override
             .map(|m| m.to_string())
@@ -298,6 +425,7 @@ impl LlmRouter {
             primary_name: canonical,
             config: config.clone(),
             quiet: false,
+            health,
         })
     }
 
@@ -318,12 +446,15 @@ impl LlmRouter {
         };
     }
 
-    /// Build ordered failover candidates:
+    /// Build ordered failover candidates across user-configured models & providers only:
     /// 1. Alternate models on the same provider (unless account balance is depleted)
     /// 2. User-configured custom providers (z.ai, cerebras, etc.)
     /// 3. User-configured built-in providers with API keys set
-    /// 4. Zero-config `lontar-free` safety net & local `ollama`
     pub fn build_candidates(&self, err_msg: &str) -> Vec<(String, String)> {
+        self.build_candidates_for_messages(err_msg, false)
+    }
+
+    pub fn build_candidates_for_messages(&self, err_msg: &str, has_media: bool) -> Vec<(String, String)> {
         let mut seen = HashSet::new();
         let primary_model = self.primary_provider.model().to_string();
         seen.insert((self.primary_name.to_lowercase(), primary_model.to_lowercase()));
@@ -382,13 +513,22 @@ impl LlmRouter {
             }
         }
 
-        // 4. Zero-config and local fallbacks
-        if self.primary_name.to_lowercase() != "lontar-free" {
-            push_candidate("lontar-free".to_string(), self.config.get_model("lontar-free"));
-            push_candidate("lontar-free".to_string(), "deepseek".to_string());
-        }
-        if self.primary_name.to_lowercase() != "ollama" {
+        // 4. Local Ollama only if explicitly synced or selected
+        if self.primary_name.to_lowercase() != "ollama" && self.config.get_synced_models("ollama").is_some() {
             push_candidate("ollama".to_string(), self.config.get_model("ollama"));
+        }
+
+        if has_media {
+            // Prioritize video-native -> vision-capable -> text-only metadata fallback
+            candidates.sort_by_key(|(prov, mdl)| {
+                if provider_supports_video(prov) {
+                    0u8
+                } else if provider_supports_vision(prov, mdl) {
+                    1u8
+                } else {
+                    2u8
+                }
+            });
         }
 
         candidates
@@ -420,16 +560,26 @@ impl LlmRouter {
                 continue;
             }
             if let Ok(prov) = create_provider(&self.primary_name, Some(&remote_mdl), &self.config) {
-                if let Ok(mut resp) = prov.chat(messages, tools).await {
-                    resp.failover = Some(FailoverInfo {
-                        from_provider: self.primary_name.clone(),
-                        from_model: self.primary_provider.model().to_string(),
-                        to_provider: self.primary_name.clone(),
-                        to_model: remote_mdl,
-                        reason: reason.to_string(),
-                        discovered_models: discovered_list,
-                    });
-                    return Some(resp);
+                match prov.chat(messages, tools).await {
+                    Ok(mut resp) => {
+                        if let Ok(mut reg) = self.health.lock() {
+                            reg.record_success(&self.primary_name, &remote_mdl, resp.usage.as_ref());
+                        }
+                        resp.failover = Some(FailoverInfo {
+                            from_provider: self.primary_name.clone(),
+                            from_model: self.primary_provider.model().to_string(),
+                            to_provider: self.primary_name.clone(),
+                            to_model: remote_mdl,
+                            reason: reason.to_string(),
+                            discovered_models: discovered_list,
+                        });
+                        return Some(resp);
+                    }
+                    Err(e) => {
+                        if let Ok(mut reg) = self.health.lock() {
+                            reg.record_failure(&self.primary_name, &remote_mdl, &e.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -453,9 +603,18 @@ impl LlmProvider for LlmRouter {
         tools: &[ToolDefinition],
     ) -> Result<ProviderResponse> {
         match self.primary_provider.chat(messages, tools).await {
-            Ok(resp) => Ok(resp),
+            Ok(resp) => {
+                if let Ok(mut reg) = self.health.lock() {
+                    reg.record_success(&self.primary_name, self.primary_provider.model(), resp.usage.as_ref());
+                }
+                Ok(resp)
+            }
             Err(e) => {
                 let err_msg = e.to_string();
+                if let Ok(mut reg) = self.health.lock() {
+                    reg.record_failure(&self.primary_name, self.primary_provider.model(), &err_msg);
+                }
+
                 let Some(reason) = classify_failover_reason(&err_msg) else {
                     return Err(e);
                 };
@@ -497,26 +656,42 @@ impl LlmProvider for LlmRouter {
 
                 // Separate same-provider static candidates from cross-provider candidates so dynamic
                 // /models healing runs before giving up on the user's chosen provider.
-                let all_candidates = self.build_candidates(&err_msg);
-                let (same_prov, other_prov): (Vec<_>, Vec<_>) = all_candidates
-                    .into_iter()
-                    .partition(|(p, _)| p.eq_ignore_ascii_case(&self.primary_name));
+                let has_media = messages.iter().any(|m| !m.attachments.is_empty());
+                let all_candidates = self.build_candidates_for_messages(&err_msg, has_media);
+                let (same_prov, other_prov): (Vec<_>, Vec<_>) = if has_media {
+                    // Preserve modality priority order (video-native -> vision -> text-only)
+                    (all_candidates, Vec::new())
+                } else {
+                    all_candidates
+                        .into_iter()
+                        .partition(|(p, _)| p.eq_ignore_ascii_case(&self.primary_name))
+                };
 
                 for (fb_prov, fb_mdl) in same_prov {
                     if !tried.insert((fb_prov.to_lowercase(), fb_mdl.to_lowercase())) {
                         continue;
                     }
                     if let Ok(provider) = create_provider(&fb_prov, Some(&fb_mdl), &self.config) {
-                        if let Ok(mut resp) = provider.chat(messages, tools).await {
-                            resp.failover = Some(FailoverInfo {
-                                from_provider: self.primary_name.clone(),
-                                from_model: self.primary_provider.model().to_string(),
-                                to_provider: fb_prov,
-                                to_model: fb_mdl,
-                                reason: reason.to_string(),
-                                discovered_models: None,
-                            });
-                            return Ok(resp);
+                        match provider.chat(messages, tools).await {
+                            Ok(mut resp) => {
+                                if let Ok(mut reg) = self.health.lock() {
+                                    reg.record_success(&fb_prov, &fb_mdl, resp.usage.as_ref());
+                                }
+                                resp.failover = Some(FailoverInfo {
+                                    from_provider: self.primary_name.clone(),
+                                    from_model: self.primary_provider.model().to_string(),
+                                    to_provider: fb_prov,
+                                    to_model: fb_mdl,
+                                    reason: reason.to_string(),
+                                    discovered_models: None,
+                                });
+                                return Ok(resp);
+                            }
+                            Err(fb_err) => {
+                                if let Ok(mut reg) = self.health.lock() {
+                                    reg.record_failure(&fb_prov, &fb_mdl, &fb_err.to_string());
+                                }
+                            }
                         }
                     }
                 }
@@ -543,6 +718,9 @@ impl LlmProvider for LlmRouter {
                     if let Ok(provider) = create_provider(&fb_prov, Some(&fb_mdl), &self.config) {
                         match provider.chat(messages, tools).await {
                             Ok(mut resp) => {
+                                if let Ok(mut reg) = self.health.lock() {
+                                    reg.record_success(&fb_prov, &fb_mdl, resp.usage.as_ref());
+                                }
                                 if !self.quiet {
                                     eprintln!(
                                         "{}",
@@ -562,6 +740,9 @@ impl LlmProvider for LlmRouter {
                                 return Ok(resp);
                             }
                             Err(fb_err) => {
+                                if let Ok(mut reg) = self.health.lock() {
+                                    reg.record_failure(&fb_prov, &fb_mdl, &fb_err.to_string());
+                                }
                                 if !self.quiet {
                                     eprintln!(
                                         "{}",

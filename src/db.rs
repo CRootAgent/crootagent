@@ -59,6 +59,20 @@ pub struct DbTestLog {
     pub timestamp: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbMediaAsset {
+    pub id: String,
+    pub session_id: String,
+    pub file_path: String,
+    pub media_kind: String,
+    pub mime_type: String,
+    pub file_size: i64,
+    pub duration_secs: Option<f64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub created_at: String,
+}
+
 pub struct Database {
     conn: Connection,
 }
@@ -138,6 +152,20 @@ impl Database {
                 output TEXT NOT NULL,
                 duration_ms INTEGER NOT NULL,
                 timestamp TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS media_assets (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                media_kind TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                duration_secs REAL,
+                width INTEGER,
+                height INTEGER,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
             );
             "#,
         )?;
@@ -240,6 +268,25 @@ impl Database {
     pub fn delete_session(&self, id: &str) -> Result<bool> {
         let count = self.conn.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
         Ok(count > 0)
+    }
+
+    pub fn update_session_name(&self, id: &str, name: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET name = ?1 WHERE id = ?2",
+            params![name, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_session_tokens(&self, id: &str, added_tokens: i64) -> Result<()> {
+        if added_tokens <= 0 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE sessions SET total_tokens = total_tokens + ?1 WHERE id = ?2",
+            params![added_tokens, id],
+        )?;
+        Ok(())
     }
 
     // --- Document CRUD ---
@@ -393,5 +440,62 @@ impl Database {
             list.push(r?);
         }
         Ok(list)
+    }
+
+    // --- Media Asset CRUD ---
+    pub fn insert_media_asset(&self, asset: &DbMediaAsset) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO media_assets (id, session_id, file_path, media_kind, mime_type, file_size, duration_secs, width, height, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                asset.id,
+                asset.session_id,
+                asset.file_path,
+                asset.media_kind,
+                asset.mime_type,
+                asset.file_size,
+                asset.duration_secs,
+                asset.width,
+                asset.height,
+                asset.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_media_assets(&self, session_id: &str) -> Result<Vec<DbMediaAsset>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, file_path, media_kind, mime_type, file_size, duration_secs, width, height, created_at
+             FROM media_assets WHERE session_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(DbMediaAsset {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                file_path: row.get(2)?,
+                media_kind: row.get(3)?,
+                mime_type: row.get(4)?,
+                file_size: row.get(5)?,
+                duration_secs: row.get(6)?,
+                width: row.get(7)?,
+                height: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    pub fn delete_media_asset(&self, id: &str) -> Result<bool> {
+        let count = self.conn.execute("DELETE FROM media_assets WHERE id = ?1", params![id])?;
+        Ok(count > 0)
+    }
+
+    pub fn clear_session_media(&self, session_id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM media_assets WHERE session_id = ?1", params![session_id])?;
+        Ok(())
     }
 }

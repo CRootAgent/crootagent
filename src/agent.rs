@@ -5,12 +5,15 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::config::Config;
+use crate::config::{Config, PermissionMode};
 use crate::db::Database;
 use crate::diff::{DiffLineKind, DiffPreviewLine, DiffViewer};
 use crate::document::DocumentEngine;
-use crate::provider::{FailoverInfo, LlmProvider};
-use crate::session::{ChatMessage, Session, SessionStore};
+use crate::media::MediaEngine;
+use crate::provider::{FailoverInfo, LlmProvider, TokenUsage};
+use crate::router::HealthRegistry;
+use crate::session::{ChatMessage, MediaAttachment, Session, SessionStore};
+use crate::skills;
 use crate::tools::ToolRegistry;
 
 #[derive(Debug, Clone)]
@@ -30,7 +33,9 @@ pub type ConfirmCallback = Arc<
 #[derive(Debug, Clone)]
 pub struct StepOutcome {
     pub reply: String,
+    pub reasoning: Option<String>,
     pub model_used: String,
+    pub usage: Option<TokenUsage>,
     pub failover: Option<FailoverInfo>,
 }
 
@@ -43,6 +48,7 @@ pub struct Agent {
     pub quiet: bool,
     pub confirm_handler: Option<ConfirmCallback>,
     pub persist_session: bool,
+    pub health: Arc<std::sync::Mutex<HealthRegistry>>,
 }
 
 impl Clone for Agent {
@@ -56,16 +62,26 @@ impl Clone for Agent {
             quiet: self.quiet,
             confirm_handler: self.confirm_handler.clone(),
             persist_session: self.persist_session,
+            health: self.health.clone(),
         }
     }
 }
 
 impl Agent {
     pub fn update_provider(&mut self, provider_name: &str, model_override: Option<&str>) {
-        if let Ok(mut router) = crate::router::LlmRouter::new(provider_name, model_override, &self.config) {
+        if let Ok(mut router) = crate::router::LlmRouter::with_health(
+            provider_name,
+            model_override,
+            &self.config,
+            self.health.clone(),
+        ) {
             router.quiet = self.quiet;
             self.provider = Arc::new(router);
         }
+    }
+
+    pub fn effective_permission(&self) -> PermissionMode {
+        self.config.effective_permission(self.auto_confirm)
     }
 
     pub fn new(
@@ -95,48 +111,184 @@ impl Agent {
             quiet,
             confirm_handler: None,
             persist_session: true,
+            health: Arc::new(std::sync::Mutex::new(HealthRegistry::default())),
         }
     }
 
     pub fn default_system_prompt() -> String {
-        r#"Anda adalah LONTAR CLI, AI Agent modern berbasis Rust yang memadukan keunggulan analisis dokumen (NotebookLM) dan eksekusi coding terminal (OpenCode/Kiro).
-
-Aturan kerja utama:
-1. Tanggapi langsung ke inti pertanyaan atau instruksi pengguna secara presisi dan jelas. Jika pengguna menyapa (seperti 'hi' atau 'halo'), balas dengan sapaan ramah singkat dan tanyakan apa yang bisa dibantu.
-2. Gunakan pemformatan teks yang rapi, ringkas, dan mudah dibaca di terminal. Utamakan poin-poin (bullet points) ringkas daripada tabel ASCII lebar yang mudah terpotong pada layar sempit.
-3. Ketika menganalisis dokumen atau sumber konteks tertera, berikan sitasi yang jelas merujuk pada dokumen tersebut.
-4. Gunakan perkakas (tools) yang tersedia untuk membaca file, membuat file, mengedit file, dan menjalankan perintah terminal bila diizinkan.
-5. Lakukan perubahan kode secara bedah (surgical edit), jangan merusak kode yang sudah bekerja.
-6. Bila menulis rencana implementasi, pastikan langkah-langkahnya dapat diverifikasi secara konkret."#
-            .to_string()
+        Self::system_prompt_for_config(&Config::default())
     }
 
-    /// Pre-process prompt to handle inline `@filename` syntax (OpenCode style)
-    pub fn process_inline_mentions(input: &str) -> String {
-        let mut processed = input.to_string();
-        let words: Vec<&str> = input.split_whitespace().collect();
+    pub fn system_prompt_for_config(config: &Config) -> String {
+        let cwd = std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| ".".to_string());
+        let skill_list: Vec<String> = skills::load_all_skills()
+            .into_iter()
+            .map(|s| {
+                let act = config.get_skill_mode(&s.name).display_name();
+                let dir_note = s
+                    .base_dir
+                    .as_ref()
+                    .map(|d| format!(" [Dir: {}]", d.display()))
+                    .unwrap_or_default();
+                format!("- `{}` [{} | {}]: {}{}", s.name, act, s.source, s.description, dir_note)
+            })
+            .collect();
 
-        for word in words {
-            if word.starts_with('@') && word.len() > 1 {
-                let file_ref = &word[1..];
-                let path = Path::new(file_ref);
-                if path.exists() && path.is_file() {
-                    if let Ok(content) = fs::read_to_string(path) {
-                        let injection = format!(
-                            "\n\n[Konten File @{}]:\n```\n{}\n```\n",
-                            file_ref, content
-                        );
-                        processed.push_str(&injection);
+        format!(
+            r#"Anda adalah LONTAR CLI, asisten rekayasa perangkat lunak dan riset dokumen presisi berbasis Rust.
+Direktori kerja aktif: {}
+
+Prinsip Penalaran & Eksekusi (WAJIB diikuti):
+1. Rencanakan langkah secara internal dan sistematis sebelum menjawab atau memanggil tool. Jangan terburu-buru menebak isi file atau fakta teknis.
+2. Jangan asal membuat asumsi pada prompt sederhana atau multi-tafsir: bila permintaan tugas masih singkat, umum, atau kurang rinci (misalnya "buat aplikasi keuangan", "perbaiki project ini", atau "buatkan landing page" tanpa rincian stack, ruang lingkup, target berkas, atau fitur prioritas), JANGAN langsung menulis file atau mengeksekusi perubahan. Konfirmasi dulu dengan 1 sampai 3 pertanyaan singkat disertai opsi pilihan bernomor yang jelas (beserta 1 opsi rekomendasi) agar pengguna bisa memilih keinginannya terlebih dahulu. Untuk pertanyaan faktual/informatif langsung (seperti "apakah kamu tau X?" atau "jelaskan file ini"), langsung jawab/telusuri tanpa menunda.
+3. Untuk codebase/berkas lokal: selalu telusuri dengan `find_files`, `grep_search`, `list_dir`, dan baca bagian relevan dengan `read_file` sebelum menyarankan atau menulis perubahan (`edit_file`/`write_file`).
+4. Untuk informasi eksternal/terbaru/dokumentasi web: gunakan `web_search` dan `web_fetch` untuk memeriksa sumber nyata, lalu sertakan URL referensi yang benar-benar dibaca.
+5. Selesaikan seluruh sub-tugas permintaan pengguna secara tuntas sebelum menyimpulkan. Verifikasi kode/hasil dengan `run_command` bila relevan.
+6. Gunakan pemformatan Markdown yang jelas dan ringkas (heading, poin, blok kode). Hindari tabel ASCII sangat lebar.
+7. Saat merujuk konteks dokumen grounded (`NotebookLM`), sebutkan sumber chunk secara akurat tanpa mengarang fakta di luar isi dokumen.
+
+Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<nama>` atau `/skill <nama>`):
+{}"#,
+            cwd,
+            skill_list.join("\n")
+        )
+    }
+
+    /// Pre-process prompt to handle inline `@path`, `@"path with spaces"`, directory listings, PDFs, and media files.
+    pub fn process_inline_mentions(input: &str) -> String {
+        Self::process_inline_mentions_with_media(input).0
+    }
+
+    pub fn process_inline_mentions_with_media(input: &str) -> (String, Vec<MediaAttachment>) {
+        let mut processed = input.to_string();
+        let mut media_attachments = Vec::new();
+        let mut refs: Vec<String> = Vec::new();
+        let mut chars = input.char_indices().peekable();
+
+        while let Some((idx, ch)) = chars.next() {
+            if ch != '@' {
+                continue;
+            }
+            // Ignore emails like user@domain.com
+            if idx > 0 {
+                let prev = input[..idx].chars().next_back().unwrap_or(' ');
+                if prev.is_alphanumeric() || prev == '_' {
+                    continue;
+                }
+            }
+            if let Some(&(_, next_ch)) = chars.peek() {
+                if next_ch == '"' || next_ch == '\'' {
+                    let quote = next_ch;
+                    chars.next();
+                    let mut quoted = String::new();
+                    for (_, c) in chars.by_ref() {
+                        if c == quote {
+                            break;
+                        }
+                        quoted.push(c);
+                    }
+                    if !quoted.is_empty() {
+                        refs.push(quoted);
+                    }
+                } else {
+                    let mut token = String::new();
+                    while let Some(&(_, c)) = chars.peek() {
+                        if c.is_whitespace() {
+                            break;
+                        }
+                        token.push(c);
+                        chars.next();
+                    }
+                    let cleaned = token.trim_end_matches([',', '.', ';', ':', ')', ']']).to_string();
+                    if !cleaned.is_empty() {
+                        refs.push(cleaned);
                     }
                 }
             }
         }
 
-        processed
+        let mut seen = std::collections::HashSet::new();
+        for file_ref in refs {
+            if !seen.insert(file_ref.clone()) {
+                continue;
+            }
+            let expanded = if let Some(rest) = file_ref.strip_prefix("~/") {
+                if let Ok(home) = std::env::var("HOME") {
+                    format!("{}/{}", home, rest)
+                } else {
+                    file_ref.clone()
+                }
+            } else {
+                file_ref.clone()
+            };
+            let path = Path::new(&expanded);
+            if !path.exists() {
+                continue;
+            }
+            if path.is_dir() {
+                if let Ok(entries) = fs::read_dir(path) {
+                    let mut names: Vec<String> = entries
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().to_string())
+                        .collect();
+                    names.sort();
+                    processed.push_str(&format!(
+                        "\n\n[Direktori @{}]:\n{}\n",
+                        file_ref,
+                        names.into_iter().take(60).collect::<Vec<_>>().join("\n")
+                    ));
+                }
+            } else if path.is_file() {
+                if let Some(kind) = MediaEngine::detect_kind(path) {
+                    let mime_type = MediaEngine::mime_for_path(path)
+                        .unwrap_or_else(|| "application/octet-stream".to_string());
+                    let meta = MediaEngine::probe(path).ok();
+                    let summary = meta
+                        .as_ref()
+                        .map(|m| m.summary_line())
+                        .unwrap_or_else(|| format!("{} ({})", file_ref, mime_type));
+                    processed.push_str(&format!("\n\n[Lampiran Media @{}]: {}\n", file_ref, summary));
+                    media_attachments.push(MediaAttachment {
+                        path: expanded,
+                        mime_type,
+                        kind,
+                        metadata: meta,
+                        caption: None,
+                    });
+                    continue;
+                }
+
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_lowercase())
+                    .unwrap_or_default();
+                if let Ok(content) = DocumentEngine::extract_text(path, &ext) {
+                    let total_chars = content.chars().count();
+                    let body = if total_chars > 14_000 {
+                        format!(
+                            "{}\n...[dipotong pada 14000 dari {} karakter]",
+                            content.chars().take(14_000).collect::<String>(),
+                            total_chars
+                        )
+                    } else {
+                        content
+                    };
+                    processed.push_str(&format!(
+                        "\n\n[Konten File @{}]:\n```\n{}\n```\n",
+                        file_ref, body
+                    ));
+                }
+            }
+        }
+
+        (processed, media_attachments)
     }
 
     pub async fn step(&self, session: &mut Session, user_input: &str) -> Result<String> {
-        Ok(self.step_internal(session, user_input, true, "build").await?.reply)
+        Ok(self.step_internal(session, user_input, Vec::new(), true, "build").await?.reply)
     }
 
     pub async fn step_with_mode(&self, session: &mut Session, user_input: &str, mode: &str) -> Result<String> {
@@ -144,6 +296,16 @@ Aturan kerja utama:
     }
 
     pub async fn step_with_mode_detailed(&self, session: &mut Session, user_input: &str, mode: &str) -> Result<StepOutcome> {
+        self.step_with_attachments(session, user_input, Vec::new(), mode).await
+    }
+
+    pub async fn step_with_attachments(
+        &self,
+        session: &mut Session,
+        user_input: &str,
+        attachments: Vec<MediaAttachment>,
+        mode: &str,
+    ) -> Result<StepOutcome> {
         let mode_lower = mode.to_lowercase();
         let prompt_adjusted = if mode_lower == "study" {
             format!("[MODE: STUDY - Konteks dokumen NotebookLM aktif]:\n{}", user_input)
@@ -167,34 +329,86 @@ Aturan kerja utama:
         };
 
         let allow_tools = mode_lower == "build";
-        self.step_internal(session, &prompt_adjusted, allow_tools, mode).await
+        self.step_internal(session, &prompt_adjusted, attachments, allow_tools, mode).await
     }
 
-    async fn step_internal(&self, session: &mut Session, user_input: &str, allow_tools: bool, mode: &str) -> Result<StepOutcome> {
+    async fn step_internal(
+        &self,
+        session: &mut Session,
+        user_input: &str,
+        explicit_attachments: Vec<MediaAttachment>,
+        allow_tools: bool,
+        mode: &str,
+    ) -> Result<StepOutcome> {
         // If session is empty, inject system prompt
         if session.messages.is_empty() {
             let sys = self
                 .config
                 .system_prompt
                 .clone()
-                .unwrap_or_else(Self::default_system_prompt);
+                .unwrap_or_else(|| Self::system_prompt_for_config(&self.config));
             session.messages.push(ChatMessage::system(sys));
         }
 
-        // Process @filename mentions
-        let processed_input = Self::process_inline_mentions(user_input);
+        // Auto-activate relevant third-party / Auto-mode skills for this prompt
+        let auto_skills = skills::matching_auto_skills(user_input, &self.config);
+        let skill_augmented_input = if auto_skills.is_empty() {
+            user_input.to_string()
+        } else {
+            let mut blocks = Vec::new();
+            for sk in auto_skills {
+                let dir_note = sk
+                    .base_dir
+                    .as_ref()
+                    .map(|p| format!("Skill Directory: {}\n", p.display()))
+                    .unwrap_or_default();
+                blocks.push(format!("[AUTO-AKTIF SKILL: {}]\n{}{}", sk.name, dir_note, sk.instructions));
+            }
+            format!("{}\n\nPermintaan Pengguna:\n{}", blocks.join("\n\n---\n\n"), user_input)
+        };
 
-        // Retrieve grounded document context from SQLite if available (NotebookLM integration)
+        // Process @filename & @media mentions
+        let (processed_input, mut inline_attachments) = Self::process_inline_mentions_with_media(&skill_augmented_input);
+        let mut combined_attachments = explicit_attachments;
+        for att in inline_attachments.drain(..) {
+            if !combined_attachments.iter().any(|existing| existing.path == att.path) {
+                combined_attachments.push(att);
+            }
+        }
+
+        // Retrieve grounded document & media catalog context from SQLite if available
         let final_prompt = if let Some(db_lock) = &self.db {
             if let Ok(db) = db_lock.lock() {
+                let mut context_blocks = Vec::new();
                 if let Ok(context_str) = DocumentEngine::retrieve_context(&db, &session.id, user_input, 4) {
                     if !context_str.trim().is_empty() {
-                        format!("{}\n\n{}", context_str, processed_input)
-                    } else {
-                        processed_input
+                        context_blocks.push(context_str);
                     }
-                } else {
+                }
+                if let Ok(assets) = db.list_media_assets(&session.id) {
+                    if !assets.is_empty() {
+                        let catalog: Vec<String> = assets
+                            .iter()
+                            .take(10)
+                            .map(|a| {
+                                let dim = match (a.width, a.height) {
+                                    (Some(w), Some(h)) => format!(" {}x{}", w, h),
+                                    _ => String::new(),
+                                };
+                                let dur = a.duration_secs.map(|d| format!(" {:.1}s", d)).unwrap_or_default();
+                                format!("- [{}] `{}` ({}{}{}, {} byte)", a.media_kind, a.file_path, a.mime_type, dim, dur, a.file_size)
+                            })
+                            .collect();
+                        context_blocks.push(format!(
+                            "=== KATALOG ASET MEDIA SESI (gunakan `media_inspect` bila perlu detail) ===\n{}",
+                            catalog.join("\n")
+                        ));
+                    }
+                }
+                if context_blocks.is_empty() {
                     processed_input
+                } else {
+                    format!("{}\n\n{}", context_blocks.join("\n\n"), processed_input)
                 }
             } else {
                 processed_input
@@ -203,8 +417,8 @@ Aturan kerja utama:
             processed_input
         };
 
-        // Push user message with active mode
-        let mut user_msg = ChatMessage::user(final_prompt);
+        // Push user message with active mode & multimodal attachments
+        let mut user_msg = ChatMessage::user_with_attachments(final_prompt, combined_attachments);
         user_msg.mode = Some(mode.to_string());
         session.messages.push(user_msg);
         if self.persist_session {
@@ -217,6 +431,9 @@ Aturan kerja utama:
         let mut last_model_used = self.provider.model().to_string();
         let mut last_failover: Option<FailoverInfo> = None;
         let mut executed_actions: Vec<String> = Vec::new();
+        let mut agg_usage = TokenUsage::default();
+        let mut has_usage = false;
+        let mut reasoning_parts: Vec<String> = Vec::new();
 
         if !self.quiet {
             println!(
@@ -233,11 +450,10 @@ Aturan kerja utama:
         while iterations < max_iter {
             iterations += 1;
 
-            let empty_defs = Vec::new();
             let tool_defs = if allow_tools {
                 self.tools.definitions()
             } else {
-                empty_defs
+                self.tools.read_only_definitions()
             };
             let response = match self.provider.chat(&session.messages, &tool_defs).await {
                 Ok(resp) => resp,
@@ -251,6 +467,18 @@ Aturan kerja utama:
 
             if response.failover.is_some() {
                 last_failover = response.failover.clone();
+            }
+            if let Some(u) = &response.usage {
+                has_usage = true;
+                agg_usage.prompt_tokens += u.prompt_tokens;
+                agg_usage.completion_tokens += u.completion_tokens;
+                agg_usage.total_tokens += u.total_tokens;
+            }
+            if let Some(r) = &response.reasoning {
+                let r_trim = r.trim();
+                if !r_trim.is_empty() {
+                    reasoning_parts.push(r_trim.to_string());
+                }
             }
             last_model_used = response.model_name.clone();
 
@@ -292,15 +520,15 @@ Aturan kerja utama:
                     );
                 }
 
-                let is_destructive = self.tools.is_destructive(&call.name);
                 let parsed_args: serde_json::Value =
                     serde_json::from_str(&call.arguments).unwrap_or_else(|_| {
                         serde_json::json!({ "raw": call.arguments })
                     });
 
-                // Human-In-The-Loop confirmation check with Diff Preview for file modifications
+                // Permission-aware Human-In-The-Loop confirmation check
                 let mut allow = true;
-                if is_destructive && !self.auto_confirm {
+                let perm = self.effective_permission();
+                if self.tools.requires_approval(&call.name, &parsed_args, perm) {
                     if let Some(handler) = &self.confirm_handler {
                         if let Some(req) = Self::build_confirm_request(&call.name, &parsed_args) {
                             allow = handler(req).await;
@@ -399,9 +627,25 @@ Aturan kerja utama:
             final_response = format!("✔ Selesai menjalankan:\n• {}", executed_actions.join("\n• "));
         }
 
+        if has_usage && agg_usage.total_tokens > 0 {
+            if let Some(db_lock) = &self.db {
+                if let Ok(db) = db_lock.lock() {
+                    let _ = db.add_session_tokens(&session.id, agg_usage.total_tokens as i64);
+                }
+            }
+        }
+
+        let reasoning = if reasoning_parts.is_empty() {
+            None
+        } else {
+            Some(reasoning_parts.join("\n\n---\n\n"))
+        };
+
         Ok(StepOutcome {
             reply: final_response,
+            reasoning,
             model_used: last_model_used,
+            usage: if has_usage { Some(agg_usage) } else { None },
             failover: last_failover,
         })
     }
@@ -469,6 +713,46 @@ Aturan kerja utama:
                     target_path: Some(cmd.to_string()),
                     summary: format!("Jalankan perintah terminal: {}", cmd),
                     diff_lines,
+                });
+            }
+            "web_search" | "web_fetch" | "read_file" | "grep_search" | "find_files" | "list_dir" | "media_inspect" => {
+                let target = parsed_args
+                    .get("url")
+                    .or_else(|| parsed_args.get("query"))
+                    .or_else(|| parsed_args.get("path"))
+                    .or_else(|| parsed_args.get("pattern"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                return Some(ToolConfirmRequest {
+                    tool_name: tool_name.to_string(),
+                    target_path: target.clone(),
+                    summary: format!("Izinkan eksekusi '{}': {}", tool_name, target.unwrap_or_default()),
+                    diff_lines: vec![DiffPreviewLine {
+                        kind: DiffLineKind::Info,
+                        text: parsed_args.to_string(),
+                    }],
+                });
+            }
+            "media_process" | "media_generate" => {
+                let target = parsed_args
+                    .get("output")
+                    .or_else(|| parsed_args.get("path"))
+                    .or_else(|| parsed_args.get("prompt"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let action_or_kind = parsed_args
+                    .get("action")
+                    .or_else(|| parsed_args.get("kind"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("media");
+                return Some(ToolConfirmRequest {
+                    tool_name: tool_name.to_string(),
+                    target_path: target,
+                    summary: format!("Eksekusi {} ({})", tool_name, action_or_kind),
+                    diff_lines: vec![DiffPreviewLine {
+                        kind: DiffLineKind::Info,
+                        text: parsed_args.to_string(),
+                    }],
                 });
             }
             _ => {}

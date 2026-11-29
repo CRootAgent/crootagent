@@ -86,15 +86,160 @@ async fn test_run_command() {
 
 #[test]
 fn test_tool_registry() {
+    use lontar::config::PermissionMode;
+
     let registry = ToolRegistry::default();
     assert!(registry.is_destructive("run_command"));
     assert!(registry.is_destructive("write_file"));
     assert!(registry.is_destructive("edit_file"));
     assert!(!registry.is_destructive("read_file"));
     assert!(!registry.is_destructive("list_dir"));
+    assert!(!registry.is_destructive("grep_search"));
+    assert!(!registry.is_destructive("find_files"));
+    assert!(!registry.is_destructive("web_search"));
+    assert!(!registry.is_destructive("web_fetch"));
+    assert!(!registry.is_destructive("media_inspect"));
+    assert!(registry.is_destructive("media_process"));
+    assert!(registry.is_destructive("media_generate"));
 
     let defs = registry.definitions();
-    assert_eq!(defs.len(), 5);
+    assert_eq!(defs.len(), 12);
+    let ro_defs = registry.read_only_definitions();
+    assert_eq!(ro_defs.len(), 7);
+
+    // PermissionMode behavior matrix
+    let safe_cmd = json!({"command": "cargo test"});
+    let risky_cmd = json!({"command": "rm -rf ./tmp"});
+    let rel_write = json!({"path": "notes.md", "content": "ok"});
+    let abs_write = json!({"path": "/tmp/outside.md", "content": "ok"});
+
+    assert!(registry.requires_approval("read_file", &json!({}), PermissionMode::RequestReview));
+    assert!(!registry.requires_approval("read_file", &json!({}), PermissionMode::Default));
+    assert!(registry.requires_approval("write_file", &rel_write, PermissionMode::Default));
+
+    assert!(!registry.requires_approval("run_command", &safe_cmd, PermissionMode::Auto));
+    assert!(registry.requires_approval("run_command", &risky_cmd, PermissionMode::Auto));
+    assert!(!registry.requires_approval("write_file", &rel_write, PermissionMode::Auto));
+    assert!(registry.requires_approval("write_file", &abs_write, PermissionMode::Auto));
+
+    assert!(!registry.requires_approval("run_command", &risky_cmd, PermissionMode::Turbo));
+    assert!(!registry.requires_approval("write_file", &abs_write, PermissionMode::Turbo));
+
+    // Path traversal via media_process `extract_audio` `format` or Windows drive path must require approval in Auto mode
+    let traversal_format = json!({
+        "action": "extract_audio",
+        "path": "clip.mp4",
+        "format": "mp3/../../outside.mp3"
+    });
+    assert!(registry.requires_approval("media_process", &traversal_format, PermissionMode::Auto));
+    let win_abs = json!({
+        "action": "convert",
+        "path": "clip.mp4",
+        "output": "C:\\temp\\out.mp4"
+    });
+    assert!(registry.requires_approval("media_process", &win_abs, PermissionMode::Auto));
+}
+
+#[tokio::test]
+async fn test_grep_search_and_find_files() {
+    let dir = tempdir().unwrap();
+    fs_setup(dir.path());
+
+    let find = FindFilesTool;
+    let found = find
+        .execute(&json!({"path": dir.path().to_str().unwrap(), "pattern": "*.rs"}))
+        .await
+        .unwrap();
+    assert!(found.contains("alpha.rs"));
+    assert!(!found.contains("notes.md"));
+
+    let grep = GrepSearchTool;
+    let hits = grep
+        .execute(&json!({"path": dir.path().to_str().unwrap(), "query": "hitung_saldo"}))
+        .await
+        .unwrap();
+    assert!(hits.contains("alpha.rs"));
+    assert!(hits.contains("hitung_saldo"));
+}
+
+fn fs_setup(root: &std::path::Path) {
+    std::fs::write(root.join("alpha.rs"), "pub fn hitung_saldo() -> i64 { 42 }\n").unwrap();
+    std::fs::write(root.join("notes.md"), "# Catatan Proyek\n").unwrap();
+}
+
+#[test]
+fn test_web_examine_html_and_ddg_parsers() {
+    use lontar::tools::web_examine::{
+        html_to_readable_text, parse_brave_html_results, parse_ddg_html_results,
+        parse_exa_search_json, parse_github_repos_json, parse_wikipedia_opensearch_json,
+    };
+
+    let html = r#"<html><head><script>secret()</script><style>body{}</style></head><body><h1>Judul Halaman</h1><p>Isi &amp; detail &quot;penting&quot;.</p></body></html>"#;
+    let clean = html_to_readable_text(html, 4096);
+    assert!(clean.contains("Judul Halaman"));
+    assert!(clean.contains("Isi & detail \"penting\"."));
+    assert!(!clean.contains("secret()"));
+
+    let ddg_sample = r#"
+        <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdoc.rust-lang.org%2Fbook%2F">The Rust Programming Language</a>
+        <a class="result__snippet">Official Rust book guide.</a>
+    "#;
+    let results = parse_ddg_html_results(ddg_sample, 5);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].0, "The Rust Programming Language");
+    assert_eq!(results[0].1, "https://doc.rust-lang.org/book/");
+    assert!(results[0].2.contains("Official Rust book"));
+
+    let brave_sample = r#"
+        <div class="snippet" data-type="web">
+            <a href="/go/v1/abc" class="l1">
+                <cite class="snippet-url">https://rust-lang.org › learn</cite>
+                <div class="title search-snippet-title">Learn Rust</div>
+            </a>
+            <div class="generic-snippet"><div class="content t-primary">Panduan resmi Rust.</div></div>
+        </div>
+    "#;
+    let brave_hits = parse_brave_html_results(brave_sample, 5);
+    assert_eq!(brave_hits.len(), 1);
+    assert_eq!(brave_hits[0].title, "Learn Rust");
+    assert_eq!(brave_hits[0].url, "https://rust-lang.org/learn");
+    assert!(brave_hits[0].snippet.contains("Panduan resmi Rust"));
+
+    let exa_json = json!({
+        "results": [{
+            "title": "CRootJS Docs",
+            "url": "https://example.org/crootjs",
+            "highlights": ["Framework JavaScript ringan untuk mahasiswa."]
+        }]
+    });
+    let exa_hits = parse_exa_search_json(&exa_json, 5);
+    assert_eq!(exa_hits.len(), 1);
+    assert_eq!(exa_hits[0].source, "Exa AI");
+    assert_eq!(exa_hits[0].url, "https://example.org/crootjs");
+
+    let gh_json = json!({
+        "items": [{
+            "full_name": "CRootAgent/lontar",
+            "html_url": "https://github.com/CRootAgent/lontar",
+            "description": "AI Terminal Assistant",
+            "language": "Rust",
+            "stargazers_count": 12
+        }]
+    });
+    let gh_hits = parse_github_repos_json(&gh_json, 4);
+    assert_eq!(gh_hits.len(), 1);
+    assert_eq!(gh_hits[0].title, "CRootAgent/lontar");
+    assert!(gh_hits[0].snippet.contains("Rust"));
+
+    let wiki_json = json!([
+        "rust",
+        ["Rust (programming language)"],
+        ["General-purpose programming language."],
+        ["https://en.wikipedia.org/wiki/Rust_(programming_language)"]
+    ]);
+    let wiki_hits = parse_wikipedia_opensearch_json(&wiki_json, 3);
+    assert_eq!(wiki_hits.len(), 1);
+    assert!(wiki_hits[0].title.contains("Wikipedia"));
 }
 
 #[tokio::test]
@@ -144,6 +289,8 @@ async fn test_agent_hitl_confirm_handler_approve_and_reject() {
                     }]),
                     model_name: "mock-model".to_string(),
                     finish_reason: Some("tool_calls".to_string()),
+                    usage: None,
+                    reasoning: None,
                     failover: None,
                 })
             } else {
@@ -152,6 +299,8 @@ async fn test_agent_hitl_confirm_handler_approve_and_reject() {
                     tool_calls: None,
                     model_name: "mock-model".to_string(),
                     finish_reason: Some("stop".to_string()),
+                    usage: None,
+                    reasoning: None,
                     failover: None,
                 })
             }

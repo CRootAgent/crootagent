@@ -1,4 +1,8 @@
-use lontar::tui::{parse_inline_spans, render_assistant_markdown};
+use lontar::tui::{
+    base64_encode, format_all_messages_for_copy, last_assistant_message_text, parse_inline_spans,
+    parse_inline_spans_with_actions, render_assistant_markdown, split_markdown_preserving_links,
+    ChatMessageItem, ClickAction,
+};
 use ratatui::style::{Color, Modifier, Style};
 
 #[test]
@@ -90,4 +94,67 @@ fn test_render_assistant_markdown_lists_and_dividers() {
         line.spans.iter().any(|s| s.content.contains("1. "))
     });
     assert!(has_num, "Numbered list should render with number prefix");
+}
+
+#[test]
+fn test_clickable_links_atomic_wrapping_and_copy_helpers() {
+    // 1. Atomic preservation of multi-word markdown link labels during split
+    let tokens = split_markdown_preserving_links(
+        "Baca [File System Access API MDN](https://developer.mozilla.org/docs) ya",
+    );
+    assert!(tokens.contains(&"[File System Access API MDN](https://developer.mozilla.org/docs)".to_string()));
+
+    // 2. Both [label](url) and bare https:// URLs get ClickAction::OpenUrl
+    let md_rich = parse_inline_spans_with_actions(
+        "Link: [Docs](https://rust-lang.org) atau https://platform.deepseek.com/api_keys.",
+        Style::default(),
+        Color::Yellow,
+    );
+    let urls: Vec<String> = md_rich
+        .iter()
+        .filter_map(|rs| match &rs.action {
+            Some(ClickAction::OpenUrl(u)) => Some(u.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://rust-lang.org".to_string(),
+            "https://platform.deepseek.com/api_keys".to_string(),
+        ]
+    );
+
+    // 3. Copy all conversation & last reply helpers + base64 OSC 52 helper
+    let msgs = vec![
+        ChatMessageItem {
+            sender: "User".to_string(),
+            text: "Apa itu Rust?".to_string(),
+            reasoning: None,
+            tokens: None,
+            mode_name: "Plan".to_string(),
+            mode_color: Color::Yellow,
+            model_info: "groq".to_string(),
+        },
+        ChatMessageItem {
+            sender: "Lontar".to_string(),
+            text: "Rust adalah bahasa pemrograman sistem.".to_string(),
+            reasoning: None,
+            tokens: Some(42),
+            mode_name: "Plan".to_string(),
+            mode_color: Color::Yellow,
+            model_info: "groq".to_string(),
+        },
+    ];
+    assert_eq!(
+        last_assistant_message_text(&msgs).as_deref(),
+        Some("Rust adalah bahasa pemrograman sistem.")
+    );
+    let all = format_all_messages_for_copy(&msgs);
+    assert!(all.contains("### Anda [Plan]"));
+    assert!(all.contains("Apa itu Rust?"));
+    assert!(all.contains("### Lontar [groq]"));
+    assert!(all.contains("Rust adalah bahasa pemrograman sistem."));
+
+    assert_eq!(base64_encode(b"Lontar"), "TG9udGFy");
 }

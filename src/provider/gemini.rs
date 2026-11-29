@@ -1,11 +1,216 @@
-use super::{LlmProvider, ProviderResponse};
-use crate::session::{ChatMessage, ToolCall};
+use super::{format_attachment_summary, LlmProvider, ProviderResponse, TokenUsage};
+use crate::media::{MediaEngine, INLINE_MEDIA_MAX_BYTES};
+use crate::session::{ChatMessage, MediaAttachment, ToolCall};
 use crate::tools::ToolDefinition;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 use uuid::Uuid;
+
+fn cached_gemini_file_uri(path: &Path, base_url: &str) -> Option<String> {
+    type FileUriCache = Mutex<HashMap<(String, u64, u128, String), String>>;
+    static CACHE: OnceLock<FileUriCache> = OnceLock::new();
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = (
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .to_string(),
+        meta.len(),
+        mtime,
+        base_url.trim_end_matches('/').to_string(),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    cache.lock().ok().and_then(|g| g.get(&key).cloned())
+}
+
+fn store_gemini_file_uri(path: &Path, base_url: &str, uri: String) {
+    type FileUriCache = Mutex<HashMap<(String, u64, u128, String), String>>;
+    static CACHE: OnceLock<FileUriCache> = OnceLock::new();
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = (
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .to_string(),
+        meta.len(),
+        mtime,
+        base_url.trim_end_matches('/').to_string(),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, uri);
+    }
+}
+
+pub fn build_gemini_inline_part(att: &MediaAttachment) -> Result<Option<Value>> {
+    let path = Path::new(&att.path);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let size = std::fs::metadata(path)?.len();
+    if size > INLINE_MEDIA_MAX_BYTES {
+        return Ok(None);
+    }
+    let b64 = MediaEngine::encode_file_base64(path, INLINE_MEDIA_MAX_BYTES)?;
+    Ok(Some(json!({
+        "inlineData": {
+            "mimeType": att.mime_type,
+            "data": b64
+        }
+    })))
+}
+
+async fn upload_gemini_file(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    path: &Path,
+    mime_type: &str,
+) -> Result<String> {
+    if let Some(uri) = cached_gemini_file_uri(path, base_url) {
+        return Ok(uri);
+    }
+
+    let bytes = tokio::fs::read(path)
+        .await
+        .with_context(|| format!("Gagal membaca file '{}' untuk upload Gemini Files API", path.display()))?;
+    let num_bytes = bytes.len();
+    let display_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "lontar_media".to_string());
+
+    let start_url = format!("{}/upload/v1beta/files", base_url.trim_end_matches('/'));
+    let init_res = client
+        .post(&start_url)
+        .header("x-goog-api-key", api_key)
+        .header("X-Goog-Upload-Protocol", "resumable")
+        .header("X-Goog-Upload-Command", "start")
+        .header("X-Goog-Upload-Header-Content-Length", num_bytes.to_string())
+        .header("X-Goog-Upload-Header-Content-Type", mime_type)
+        .header("Content-Type", "application/json")
+        .json(&json!({ "file": { "display_name": display_name } }))
+        .send()
+        .await
+        .map_err(|e| anyhow!("Gagal memulai upload Gemini Files API: {}", e.without_url()))?;
+
+    if !init_res.status().is_success() {
+        let err = init_res.text().await.unwrap_or_default();
+        bail!("Gemini Files API init gagal: {}", err);
+    }
+
+    let upload_url = init_res
+        .headers()
+        .get("x-goog-upload-url")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| anyhow!("Gemini Files API tidak mengembalikan x-goog-upload-url"))?
+        .to_string();
+
+    let upload_res = client
+        .post(&upload_url)
+        .header("Content-Length", num_bytes.to_string())
+        .header("X-Goog-Upload-Offset", "0")
+        .header("X-Goog-Upload-Command", "upload, finalize")
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| anyhow!("Gagal mengunggah byte ke Gemini Files API: {}", e.without_url()))?;
+
+    if !upload_res.status().is_success() {
+        let err = upload_res.text().await.unwrap_or_default();
+        bail!("Gemini Files API finalize gagal: {}", err);
+    }
+
+    let file_info: Value = upload_res.json().await?;
+    let file_obj = file_info.get("file").unwrap_or(&file_info);
+    let file_uri = file_obj
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("Gemini Files API tidak mengembalikan file.uri"))?
+        .to_string();
+    let file_name = file_obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut state = file_obj
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ACTIVE")
+        .to_string();
+
+    // Poll until video/audio processing completes
+    if state == "PROCESSING" && !file_name.is_empty() {
+        let poll_url = format!(
+            "{}/v1beta/{}",
+            base_url.trim_end_matches('/'),
+            file_name.trim_start_matches('/')
+        );
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let poll_res = client
+                .get(&poll_url)
+                .header("x-goog-api-key", api_key)
+                .send()
+                .await
+                .map_err(|e| anyhow!("Gagal polling Gemini Files API: {}", e.without_url()))?;
+            let status = poll_res.status();
+            if !status.is_success() {
+                let err_txt = poll_res.text().await.unwrap_or_default();
+                if status.as_u16() < 500 {
+                    bail!("Polling Gemini Files API gagal (HTTP {}): {}", status, err_txt);
+                }
+                continue;
+            }
+            let poll_json: Value = poll_res.json().await?;
+            state = poll_json
+                .get("state")
+                .or_else(|| poll_json.pointer("/file/state"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("PROCESSING")
+                .to_string();
+            if state == "ACTIVE" || state == "FAILED" {
+                break;
+            }
+        }
+    }
+
+    if state == "FAILED" {
+        bail!("Pemrosesan file media oleh Gemini Files API gagal (state=FAILED)");
+    }
+    if state != "ACTIVE" {
+        bail!(
+            "Timeout menunggu pemrosesan file media oleh Gemini Files API (state terakhir: {})",
+            state
+        );
+    }
+
+    store_gemini_file_uri(path, base_url, file_uri.clone());
+    Ok(file_uri)
+}
 
 pub struct GeminiProvider {
     api_key: String,
@@ -41,14 +246,14 @@ impl LlmProvider for GeminiProvider {
         tools: &[ToolDefinition],
     ) -> Result<ProviderResponse> {
         let url = format!(
-            "{}/v1beta/models/{}:generateContent?key={}",
+            "{}/v1beta/models/{}:generateContent",
             self.base_url.trim_end_matches('/'),
-            self.model,
-            self.api_key
+            self.model
         );
 
         let mut system_instruction = None;
         let mut contents = Vec::new();
+        let mut call_id_to_name: HashMap<String, String> = HashMap::new();
 
         for msg in messages {
             if msg.role == "system" {
@@ -64,7 +269,12 @@ impl LlmProvider for GeminiProvider {
                 let content_str = msg.content.clone().unwrap_or_default();
                 let parsed_resp: Value = serde_json::from_str(&content_str)
                     .unwrap_or_else(|_| json!({ "output": content_str }));
-                let function_name = msg.tool_call_id.clone().unwrap_or_else(|| "tool".to_string());
+                let function_name = msg
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| call_id_to_name.get(id).cloned())
+                    .or_else(|| msg.tool_call_id.clone())
+                    .unwrap_or_else(|| "tool".to_string());
                 contents.push(json!({
                     "role": "function",
                     "parts": [{
@@ -86,8 +296,39 @@ impl LlmProvider for GeminiProvider {
                 }
             }
 
+            for att in &msg.attachments {
+                match build_gemini_inline_part(att) {
+                    Ok(Some(inline_part)) => parts.push(inline_part),
+                    _ => {
+                        let path = Path::new(&att.path);
+                        if path.exists() {
+                            let uri = upload_gemini_file(
+                                &self.client,
+                                &self.base_url,
+                                &self.api_key,
+                                path,
+                                &att.mime_type,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!("Gagal mengunggah lampiran '{}' ke Gemini Files API", att.path)
+                            })?;
+                            parts.push(json!({
+                                "fileData": {
+                                    "mimeType": att.mime_type,
+                                    "fileUri": uri
+                                }
+                            }));
+                        } else {
+                            parts.push(json!({ "text": format_attachment_summary(att) }));
+                        }
+                    }
+                }
+            }
+
             if let Some(calls) = &msg.tool_calls {
                 for call in calls {
+                    call_id_to_name.insert(call.id.clone(), call.name.clone());
                     let parsed_args: Value = serde_json::from_str(&call.arguments)
                         .unwrap_or_else(|_| json!({}));
                     parts.push(json!({
@@ -132,11 +373,12 @@ impl LlmProvider for GeminiProvider {
         let res = self
             .client
             .post(&url)
+            .header("x-goog-api-key", &self.api_key)
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
             .await
-            .with_context(|| format!("Gagal memanggil API Google Gemini di {}", self.base_url))?;
+            .map_err(|e| anyhow!("Gagal memanggil API Google Gemini di {}: {}", self.base_url, e.without_url()))?;
 
         let status = res.status();
         let res_text = res.text().await.unwrap_or_default();
@@ -159,12 +401,20 @@ impl LlmProvider for GeminiProvider {
             .and_then(|p| p.as_array());
 
         let mut text_parts = Vec::new();
+        let mut thought_parts = Vec::new();
         let mut tool_calls = Vec::new();
 
         if let Some(parts_arr) = parts {
             for part in parts_arr {
+                let is_thought = part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
                 if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-                    text_parts.push(t.to_string());
+                    if is_thought {
+                        if !t.trim().is_empty() {
+                            thought_parts.push(t.trim().to_string());
+                        }
+                    } else {
+                        text_parts.push(t.to_string());
+                    }
                 }
                 if let Some(fcall) = part.get("functionCall") {
                     let name = fcall.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -184,17 +434,42 @@ impl LlmProvider for GeminiProvider {
         } else {
             None
         };
+        let reasoning = if !thought_parts.is_empty() {
+            Some(thought_parts.join("\n\n"))
+        } else {
+            None
+        };
 
         let finish_reason = candidate
             .get("finishReason")
             .and_then(|f| f.as_str())
             .map(|s| s.to_string());
 
+        let usage = res_json.get("usageMetadata").and_then(|u| {
+            let prompt_tokens = u.get("promptTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let completion_tokens = u.get("candidatesTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let total_tokens = u
+                .get("totalTokenCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(prompt_tokens + completion_tokens);
+            if total_tokens == 0 {
+                None
+            } else {
+                Some(TokenUsage {
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                })
+            }
+        });
+
         Ok(ProviderResponse {
             content,
+            reasoning,
             tool_calls: if !tool_calls.is_empty() { Some(tool_calls) } else { None },
             model_name: format!("gemini:{}", self.model),
             finish_reason,
+            usage,
             failover: None,
         })
     }

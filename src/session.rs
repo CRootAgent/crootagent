@@ -6,6 +6,18 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::config::Config;
+use crate::media::{MediaKind, MediaMetadata};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaAttachment {
+    pub path: String,
+    pub mime_type: String,
+    pub kind: MediaKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<MediaMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -27,11 +39,17 @@ pub struct ChatMessage {
     pub model_attribution: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MediaAttachment>,
     pub timestamp: DateTime<Utc>,
 }
 
 impl ChatMessage {
     pub fn user(content: impl Into<String>) -> Self {
+        Self::user_with_attachments(content, Vec::new())
+    }
+
+    pub fn user_with_attachments(content: impl Into<String>, attachments: Vec<MediaAttachment>) -> Self {
         Self {
             role: "user".to_string(),
             content: Some(content.into()),
@@ -39,6 +57,7 @@ impl ChatMessage {
             tool_call_id: None,
             model_attribution: None,
             mode: None,
+            attachments,
             timestamp: Utc::now(),
         }
     }
@@ -51,6 +70,7 @@ impl ChatMessage {
             tool_call_id: None,
             model_attribution: None,
             mode: None,
+            attachments: Vec::new(),
             timestamp: Utc::now(),
         }
     }
@@ -63,6 +83,7 @@ impl ChatMessage {
             tool_call_id: None,
             model_attribution: model,
             mode: None,
+            attachments: Vec::new(),
             timestamp: Utc::now(),
         }
     }
@@ -75,6 +96,7 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id),
             model_attribution: None,
             mode: None,
+            attachments: Vec::new(),
             timestamp: Utc::now(),
         }
     }
@@ -118,7 +140,8 @@ impl SessionStore {
     pub fn create(name: Option<String>, provider: String, model: String) -> Result<Session> {
         Self::init()?;
         let id = Uuid::new_v4().to_string();
-        let display_name = name.unwrap_or_else(|| format!("Session-{}", &id[..8]));
+        // Leave unnamed new sessions empty so the UI displays a clean placeholder until the first user prompt
+        let display_name = name.map(|n| n.trim().to_string()).unwrap_or_default();
         let session = Session {
             id,
             name: display_name,
@@ -130,6 +153,113 @@ impl SessionStore {
         };
         Self::save(&session)?;
         Ok(session)
+    }
+
+    pub fn is_unnamed_or_code(name: &str) -> bool {
+        let t = name.trim();
+        if t.is_empty() {
+            return true;
+        }
+        if let Some(hex) = t.strip_prefix("Session-") {
+            return hex.len() == 8 && hex.chars().all(|c| c.is_ascii_hexdigit());
+        }
+        false
+    }
+
+    pub fn display_name(name: &str) -> &str {
+        if Self::is_unnamed_or_code(name) {
+            "(Sesi Baru - menanti prompt)"
+        } else {
+            name.trim()
+        }
+    }
+
+    /// Derive a concise, human-readable session title from the user's first prompt.
+    pub fn summarize_title_from_prompt(raw_prompt: &str) -> String {
+        let mut s = raw_prompt.trim().to_string();
+
+        // Strip UI helper prefixes such as `[Konteks: file.pdf]` or `/skill <name>`
+        if s.starts_with("[Konteks:") {
+            if let Some(end_bracket) = s.find(']') {
+                s = s[end_bracket + 1..].trim().to_string();
+            }
+        }
+        if let Some(rest) = s.strip_prefix("/skill ") {
+            let mut parts = rest.trim().splitn(2, char::is_whitespace);
+            let _skill_name = parts.next();
+            if let Some(after) = parts.next() {
+                s = after.trim().to_string();
+            }
+        } else {
+            for prefix in ["/prd ", "/study-guide ", "/tasklist "] {
+                if let Some(rest) = s.strip_prefix(prefix) {
+                    s = rest.trim().to_string();
+                    break;
+                }
+            }
+        }
+
+        // Convert `@path/to/file.ext` or `@"path/file.ext"` into clean basename
+        let mut tokens: Vec<String> = Vec::new();
+        for tok in s.split_whitespace() {
+            let clean_tok = tok.trim_matches(|c| c == '"' || c == '\'' || c == '`' || c == '*' || c == '#');
+            if let Some(at_path) = clean_tok.strip_prefix('@') {
+                let base = std::path::Path::new(at_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(at_path)
+                    .trim();
+                if !base.is_empty() {
+                    tokens.push(base.to_string());
+                }
+            } else if !clean_tok.is_empty() {
+                tokens.push(clean_tok.to_string());
+            }
+        }
+
+        let joined = tokens.join(" ");
+        let trimmed = joined.trim();
+        if trimmed.is_empty() {
+            return "Percakapan Baru".to_string();
+        }
+
+        let max_words = 7;
+        let max_chars = 46;
+        let mut chosen_words: Vec<&str> = Vec::new();
+        let mut current_len = 0usize;
+        let all_words: Vec<&str> = trimmed.split_whitespace().collect();
+        let mut was_truncated = false;
+
+        for (idx, w) in all_words.iter().enumerate() {
+            if idx >= max_words {
+                was_truncated = true;
+                break;
+            }
+            let w_chars = w.chars().count();
+            let extra = if chosen_words.is_empty() { w_chars } else { w_chars + 1 };
+            if current_len + extra > max_chars {
+                if chosen_words.is_empty() {
+                    let cut: String = w.chars().take(max_chars.saturating_sub(1)).collect();
+                    return format!("{}…", cut);
+                }
+                was_truncated = true;
+                break;
+            }
+            chosen_words.push(w);
+            current_len += extra;
+        }
+
+        let mut summary = chosen_words.join(" ");
+        summary = summary.trim_end_matches(|c: char| matches!(c, ',' | '.' | ';' | ':')).to_string();
+        if was_truncated && !summary.is_empty() {
+            summary.push('…');
+        }
+
+        let mut chars = summary.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => "Percakapan Baru".to_string(),
+        }
     }
 
     pub fn save(session: &Session) -> Result<()> {

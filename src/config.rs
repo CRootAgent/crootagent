@@ -4,12 +4,114 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    RequestReview,
+    Default,
+    Auto,
+    Turbo,
+}
+
+impl Default for PermissionMode {
+    fn default() -> Self {
+        Self::Default
+    }
+}
+
+impl PermissionMode {
+    pub fn all() -> [Self; 4] {
+        [Self::RequestReview, Self::Default, Self::Auto, Self::Turbo]
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::RequestReview => "request_review",
+            Self::Default => "default",
+            Self::Auto => "auto",
+            Self::Turbo => "turbo",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::RequestReview => "Request Review",
+            Self::Default => "Default",
+            Self::Auto => "Auto",
+            Self::Turbo => "Turbo",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::RequestReview => "Every command requires approval.",
+            Self::Default => "Ask before sensitive operations.",
+            Self::Auto => "Automatically decide if commands run.",
+            Self::Turbo => "Run all commands without restrictions.",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().replace('-', "_").as_str() {
+            "request_review" | "review" | "strict" => Some(Self::RequestReview),
+            "default" | "standard" | "normal" => Some(Self::Default),
+            "auto" | "smart" => Some(Self::Auto),
+            "turbo" | "all" | "yes" | "bypass" => Some(Self::Turbo),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillActivation {
+    Auto,
+    Manual,
+}
+
+impl Default for SkillActivation {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl SkillActivation {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Manual => "Manual",
+        }
+    }
+
+    pub fn toggle(&self) -> Self {
+        match self {
+            Self::Auto => Self::Manual,
+            Self::Manual => Self::Auto,
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "auto" | "otomatis" | "on" | "true" => Some(Self::Auto),
+            "manual" | "command" | "explicit" | "off" | "false" => Some(Self::Manual),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub default_provider: String,
-    pub lontar_free_model: String,
     pub auto_confirm: bool,
+    pub permission_mode: PermissionMode,
     pub max_iterations: usize,
     pub system_prompt: Option<String>,
 
@@ -61,11 +163,36 @@ pub struct Config {
     pub anthropic_base_url: Option<String>,
     pub anthropic_model: String,
 
+    // Optional Web Search API (Exa AI for higher-reliability semantic search)
+    pub exa_api_key: Option<String>,
+
     // Custom OpenAI-compatible Providers (e.g. z.ai, cerebras, together, vLLM, LMStudio, etc.)
     pub custom_providers: std::collections::HashMap<String, CustomProviderConfig>,
 
     // Per-provider models dynamically synced from live `/models` endpoints
     pub synced_models: std::collections::HashMap<String, Vec<String>>,
+
+    // Per-skill activation mode ("auto" or "manual")
+    pub skill_modes: std::collections::HashMap<String, SkillActivation>,
+
+    // Recently used models ordered newest-first
+    pub recent_models: Vec<RecentModelEntry>,
+
+    // Models explicitly removed by the user from the model selector
+    pub hidden_models: Vec<RecentModelEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecentModelEntry {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderPreset {
+    pub id: &'static str,
+    pub base_url: &'static str,
+    pub default_model: &'static str,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -88,9 +215,9 @@ pub struct CustomProviderConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            default_provider: "lontar-free".to_string(),
-            lontar_free_model: "openai-fast".to_string(),
+            default_provider: "groq".to_string(),
             auto_confirm: false,
+            permission_mode: PermissionMode::Default,
             max_iterations: 25,
             system_prompt: None,
 
@@ -133,8 +260,13 @@ impl Default for Config {
             anthropic_base_url: std::env::var("ANTHROPIC_BASE_URL").ok(),
             anthropic_model: "claude-3-5-sonnet-20241022".to_string(),
 
+            exa_api_key: std::env::var("EXA_API_KEY").ok(),
+
             custom_providers: std::collections::HashMap::new(),
             synced_models: std::collections::HashMap::new(),
+            skill_modes: std::collections::HashMap::new(),
+            recent_models: Vec::new(),
+            hidden_models: Vec::new(),
         }
     }
 }
@@ -163,11 +295,42 @@ impl Config {
     }
 
     pub fn load_from(path: &std::path::Path) -> Result<Self> {
+        let bak_path = path.with_extension("toml.bak");
         let mut config = if path.exists() {
             let content = fs::read_to_string(path)
                 .with_context(|| format!("Gagal membaca config dari {:?}", path))?;
-            toml::from_str::<Config>(&content)
-                .with_context(|| "Gagal parse format config.toml")?
+            match toml::from_str::<Config>(&content) {
+                Ok(parsed) => parsed,
+                Err(parse_err) => {
+                    if bak_path.exists() {
+                        if let Ok(bak_content) = fs::read_to_string(&bak_path) {
+                            if let Ok(bak_parsed) = toml::from_str::<Config>(&bak_content) {
+                                eprintln!(
+                                    "⚠️ config.toml rusak ({}), memulihkan dari backup {:?}",
+                                    parse_err, bak_path
+                                );
+                                bak_parsed
+                            } else {
+                                return Err(anyhow::Error::new(parse_err)
+                                    .context("Gagal parse format config.toml"));
+                            }
+                        } else {
+                            return Err(anyhow::Error::new(parse_err)
+                                .context("Gagal parse format config.toml"));
+                        }
+                    } else {
+                        return Err(anyhow::Error::new(parse_err)
+                            .context("Gagal parse format config.toml"));
+                    }
+                }
+            }
+        } else if bak_path.exists() {
+            let bak_content = fs::read_to_string(&bak_path)
+                .with_context(|| format!("Gagal membaca backup config dari {:?}", bak_path))?;
+            let restored = toml::from_str::<Config>(&bak_content)
+                .with_context(|| "Gagal parse backup config.toml.bak")?;
+            let _ = restored.save_to(path);
+            restored
         } else {
             let def = Config::default();
             let _ = def.save_to(path);
@@ -218,20 +381,171 @@ impl Config {
     /// Normalize provider aliases into a single canonical ID.
     pub fn canonical_provider_name(provider: &str) -> String {
         match provider.trim().to_lowercase().as_str() {
-            "lontar-free" | "free" | "lontar" | "zero" => "lontar-free".to_string(),
             "gemini" | "google" => "gemini".to_string(),
             "sambanova" | "samba" => "sambanova".to_string(),
             "anthropic" | "claude" => "anthropic".to_string(),
             "z.ai" | "zai" | "zhipu" | "bigmodel" => "z.ai".to_string(),
+            "huggingface" | "hf" => "huggingface".to_string(),
+            "nvidia" | "nim" => "nvidia".to_string(),
+            "moonshot" | "kimi" => "moonshot".to_string(),
+            "xai" | "grok" => "xai".to_string(),
             other => other.to_string(),
         }
+    }
+
+    /// Official Base URL and starter model presets so users don't have to hunt URLs manually.
+    pub fn preset_provider(name: &str) -> Option<ProviderPreset> {
+        let p = Self::canonical_provider_name(name);
+        match p.as_str() {
+            "deepseek" => Some(ProviderPreset {
+                id: "deepseek",
+                base_url: "https://api.deepseek.com",
+                default_model: "deepseek-flash",
+            }),
+            "gemini" => Some(ProviderPreset {
+                id: "gemini",
+                base_url: "https://generativelanguage.googleapis.com",
+                default_model: "gemini-3.5-flash-lite",
+            }),
+            "groq" => Some(ProviderPreset {
+                id: "groq",
+                base_url: "https://api.groq.com/openai/v1",
+                default_model: "llama-3.3-70b-versatile",
+            }),
+            "openrouter" => Some(ProviderPreset {
+                id: "openrouter",
+                base_url: "https://openrouter.ai/api/v1",
+                default_model: "nvidia/nemotron-3.5-lightning:free",
+            }),
+            "sambanova" => Some(ProviderPreset {
+                id: "sambanova",
+                base_url: "https://api.sambanova.ai/v1",
+                default_model: "Meta-Llama-3.3-70B-Instruct",
+            }),
+            "mistral" => Some(ProviderPreset {
+                id: "mistral",
+                base_url: "https://api.mistral.ai/v1",
+                default_model: "mistral-small-latest",
+            }),
+            "github" => Some(ProviderPreset {
+                id: "github",
+                base_url: "https://models.inference.ai.azure.com",
+                default_model: "gpt-4o-mini",
+            }),
+            "openai" => Some(ProviderPreset {
+                id: "openai",
+                base_url: "https://api.openai.com/v1",
+                default_model: "gpt-4o-mini",
+            }),
+            "anthropic" => Some(ProviderPreset {
+                id: "anthropic",
+                base_url: "https://api.anthropic.com",
+                default_model: "claude-3-5-sonnet-20241022",
+            }),
+            "huggingface" => Some(ProviderPreset {
+                id: "huggingface",
+                base_url: "https://router.huggingface.co/v1",
+                default_model: "meta-llama/Llama-3.1-8B-Instruct",
+            }),
+            "bytez" => Some(ProviderPreset {
+                id: "bytez",
+                base_url: "https://api.bytez.com/models/v2/openai/v1",
+                default_model: "Qwen/Qwen3-4B",
+            }),
+            "z.ai" => Some(ProviderPreset {
+                id: "z.ai",
+                base_url: "https://api.z.ai/api/paas/v4",
+                default_model: "glm-4.5-flash",
+            }),
+            "cerebras" => Some(ProviderPreset {
+                id: "cerebras",
+                base_url: "https://api.cerebras.ai/v1",
+                default_model: "llama3.3-70b",
+            }),
+            "together" => Some(ProviderPreset {
+                id: "together",
+                base_url: "https://api.together.xyz/v1",
+                default_model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+            }),
+            "nvidia" => Some(ProviderPreset {
+                id: "nvidia",
+                base_url: "https://integrate.api.nvidia.com/v1",
+                default_model: "meta/llama-3.3-70b-instruct",
+            }),
+            "fireworks" => Some(ProviderPreset {
+                id: "fireworks",
+                base_url: "https://api.fireworks.ai/inference/v1",
+                default_model: "accounts/fireworks/models/llama-v3p3-70b-instruct",
+            }),
+            "siliconflow" => Some(ProviderPreset {
+                id: "siliconflow",
+                base_url: "https://api.siliconflow.com/v1",
+                default_model: "Qwen/Qwen2.5-7B-Instruct",
+            }),
+            "deepinfra" => Some(ProviderPreset {
+                id: "deepinfra",
+                base_url: "https://api.deepinfra.com/v1/openai",
+                default_model: "meta-llama/Llama-3.3-70B-Instruct",
+            }),
+            "hyperbolic" => Some(ProviderPreset {
+                id: "hyperbolic",
+                base_url: "https://api.hyperbolic.xyz/v1",
+                default_model: "meta-llama/Llama-3.3-70B-Instruct",
+            }),
+            "moonshot" => Some(ProviderPreset {
+                id: "moonshot",
+                base_url: "https://api.moonshot.ai/v1",
+                default_model: "kimi-k2-0711-preview",
+            }),
+            "xai" => Some(ProviderPreset {
+                id: "xai",
+                base_url: "https://api.x.ai/v1",
+                default_model: "grok-3-mini",
+            }),
+            _ => None,
+        }
+    }
+
+    /// Strip trailing full-endpoint suffixes (`/chat/completions`, `/models`) if user copied a cURL URL.
+    pub fn normalize_custom_base_url(raw: &str) -> String {
+        let mut cleaned = raw.trim().trim_end_matches('/').to_string();
+        for suffix in ["/chat/completions", "/completions", "/models"] {
+            if cleaned.to_lowercase().ends_with(suffix) {
+                let keep = cleaned.len() - suffix.len();
+                cleaned.truncate(keep);
+                cleaned = cleaned.trim_end_matches('/').to_string();
+            }
+        }
+        cleaned
+    }
+
+    /// Detect when a user pasted a web dashboard URL (e.g. `.../api/key`) instead of an API endpoint.
+    pub fn looks_like_dashboard_url(raw: &str) -> bool {
+        let lower = raw.trim().trim_end_matches('/').to_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return false;
+        }
+        let is_dashboard_path = lower.ends_with("/api/key")
+            || lower.ends_with("/api-keys")
+            || lower.ends_with("/api_keys")
+            || lower.ends_with("/settings/keys")
+            || lower.ends_with("/tokens")
+            || lower.ends_with("/keys")
+            || lower.ends_with("/dashboard");
+        let looks_like_api_host_or_version = lower.contains("://api.")
+            || lower.contains("://router.")
+            || lower.contains("://integrate.")
+            || lower.contains("/v1")
+            || lower.contains("/v2")
+            || lower.contains("/v4")
+            || lower.contains("/openai");
+        is_dashboard_path && !looks_like_api_host_or_version
     }
 
     pub fn is_builtin_provider(provider: &str) -> bool {
         matches!(
             Self::canonical_provider_name(provider).as_str(),
-            "lontar-free"
-                | "groq"
+            "groq"
                 | "gemini"
                 | "openrouter"
                 | "deepseek"
@@ -247,9 +561,42 @@ impl Config {
     pub fn has_configured_provider(&self, provider: &str) -> bool {
         let p = Self::canonical_provider_name(provider);
         p == "ollama"
-            || p == "lontar-free"
             || self.get_api_key(&p).is_some()
             || self.custom_providers.contains_key(&p)
+    }
+
+    /// Resolve first explicitly configured provider (checking keys & custom providers, skipping unconfigured defaults).
+    pub fn first_configured_provider(&self) -> Option<String> {
+        let def = Self::canonical_provider_name(&self.default_provider);
+        if self.get_api_key(&def).is_some() || self.custom_providers.contains_key(&def) {
+            return Some(def);
+        }
+        for p in [
+            "groq",
+            "gemini",
+            "deepseek",
+            "openrouter",
+            "sambanova",
+            "mistral",
+            "github",
+            "openai",
+            "anthropic",
+        ] {
+            if self.get_api_key(p).is_some() {
+                return Some(p.to_string());
+            }
+        }
+        let mut custom_keys: Vec<String> = self.custom_providers.keys().cloned().collect();
+        custom_keys.sort();
+        custom_keys.into_iter().next()
+    }
+
+    pub fn effective_permission(&self, cli_yes: bool) -> PermissionMode {
+        if cli_yes || self.auto_confirm {
+            PermissionMode::Turbo
+        } else {
+            self.permission_mode
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -263,8 +610,16 @@ impl Config {
         }
         let toml_str = toml::to_string_pretty(self)
             .with_context(|| "Gagal serialize config to TOML")?;
-        fs::write(path, toml_str)
-            .with_context(|| format!("Gagal menulis file config ke {:?}", path))?;
+        let tmp_path = path.with_extension("toml.tmp");
+        fs::write(&tmp_path, &toml_str)
+            .with_context(|| format!("Gagal menulis file sementara config ke {:?}", tmp_path))?;
+        fs::rename(&tmp_path, path)
+            .with_context(|| format!("Gagal menyimpan file config ke {:?}", path))?;
+        // Keep backup whenever user has any saved API key or custom provider
+        if self.first_configured_provider().is_some() {
+            let bak_path = path.with_extension("toml.bak");
+            let _ = fs::write(&bak_path, &toml_str);
+        }
         Ok(())
     }
 
@@ -276,7 +631,6 @@ impl Config {
             return;
         }
         match canonical.as_str() {
-            "lontar-free" => self.lontar_free_model = m.to_string(),
             "groq" => self.groq_model = m.to_string(),
             "gemini" => self.gemini_model = m.to_string(),
             "openrouter" => self.openrouter_model = m.to_string(),
@@ -347,12 +701,23 @@ impl Config {
 
         self.synced_models.insert(canonical.clone(), dedup_live.clone());
 
+        // Prune stale recent entries and unhide newly synced models for this provider
+        self.recent_models.retain(|r| {
+            Self::canonical_provider_name(&r.provider_id) != canonical
+                || dedup_live.iter().any(|lm| lm.eq_ignore_ascii_case(&r.model_id))
+        });
+        self.hidden_models.retain(|h| {
+            Self::canonical_provider_name(&h.provider_id) != canonical
+                || !dedup_live.iter().any(|lm| lm.eq_ignore_ascii_case(&h.model_id))
+        });
+
         let current_model = self.get_model(&canonical);
         let switched_default_to = if !dedup_live.is_empty()
             && !dedup_live.iter().any(|m| m.eq_ignore_ascii_case(&current_model))
         {
             if let Some(best) = crate::provider::pick_preferred_chat_model(&dedup_live) {
                 self.set_provider_model_in_memory(&canonical, &best);
+                self.record_recent_model_in_memory(&canonical, &best);
                 Some(best)
             } else {
                 None
@@ -380,6 +745,56 @@ impl Config {
         Ok(outcome)
     }
 
+    /// Record a `(provider, model)` at index 0 of `recent_models` (newest-first, max 8 entries).
+    pub fn record_recent_model_in_memory(&mut self, provider: &str, model: &str) -> bool {
+        let canonical = Self::canonical_provider_name(provider);
+        let trimmed = model.trim();
+        if trimmed.is_empty() || trimmed == "default-model" {
+            return false;
+        }
+        self.hidden_models.retain(|h| {
+            !(Self::canonical_provider_name(&h.provider_id) == canonical
+                && h.model_id.eq_ignore_ascii_case(trimmed))
+        });
+        if let Some(first) = self.recent_models.first() {
+            if Self::canonical_provider_name(&first.provider_id) == canonical
+                && first.model_id == trimmed
+            {
+                return false;
+            }
+        }
+        self.recent_models.retain(|r| {
+            !(Self::canonical_provider_name(&r.provider_id) == canonical
+                && r.model_id.eq_ignore_ascii_case(trimmed))
+        });
+        self.recent_models.insert(
+            0,
+            RecentModelEntry {
+                provider_id: canonical,
+                model_id: trimmed.to_string(),
+            },
+        );
+        self.recent_models.truncate(8);
+        true
+    }
+
+    pub fn record_recent_model_and_save(&mut self, provider: &str, model: &str) -> Result<bool> {
+        let changed = self.record_recent_model_in_memory(provider, model);
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
+    pub fn is_model_hidden(&self, provider: &str, model: &str) -> bool {
+        let canonical = Self::canonical_provider_name(provider);
+        let trimmed = model.trim();
+        self.hidden_models.iter().any(|h| {
+            Self::canonical_provider_name(&h.provider_id) == canonical
+                && h.model_id.eq_ignore_ascii_case(trimmed)
+        })
+    }
+
     /// Update active default_provider and model in memory without touching disk.
     pub fn activate_provider_in_memory(&mut self, provider: &str, model: Option<&str>) {
         let canonical = Self::canonical_provider_name(provider);
@@ -387,6 +802,8 @@ impl Config {
         if let Some(m) = model {
             self.set_provider_model_in_memory(&canonical, m);
         }
+        let active_model = self.get_model(&canonical);
+        self.record_recent_model_in_memory(&canonical, &active_model);
     }
 
     /// Persist active default_provider and model cleanly to disk so restarts preserve user choice.
@@ -412,8 +829,25 @@ impl Config {
 
         match key {
             "default_provider" => self.default_provider = Self::canonical_provider_name(trimmed),
-            "lontar_free_model" | "lontar-free_model" => self.lontar_free_model = trimmed.to_string(),
-            "auto_confirm" => self.auto_confirm = trimmed.parse().unwrap_or(false),
+            "auto_confirm" => {
+                let b = trimmed.parse().unwrap_or(false);
+                self.auto_confirm = b;
+                if b {
+                    self.permission_mode = PermissionMode::Turbo;
+                } else if self.permission_mode == PermissionMode::Turbo {
+                    self.permission_mode = PermissionMode::Default;
+                }
+            }
+            "permission_mode" | "permissions" => {
+                let parsed = PermissionMode::from_str_loose(trimmed).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Permission '{}' tidak valid. Pilih: request_review, default, auto, atau turbo.",
+                        trimmed
+                    )
+                })?;
+                self.permission_mode = parsed;
+                self.auto_confirm = parsed == PermissionMode::Turbo;
+            }
             "max_iterations" => self.max_iterations = trimmed.parse().unwrap_or(25),
 
             "groq_api_key" => self.groq_api_key = opt_val(),
@@ -455,6 +889,8 @@ impl Config {
             "anthropic_model" => self.anthropic_model = trimmed.to_string(),
             "anthropic_base_url" => self.anthropic_base_url = opt_val(),
 
+            "exa_api_key" | "exa" => self.exa_api_key = opt_val(),
+
             _ => {
                 // Support dynamic `<custom_provider>_{api_key,model,base_url}` updates
                 let handled = if let Some(prefix) = key.strip_suffix("_api_key") {
@@ -486,7 +922,7 @@ impl Config {
                 };
 
                 if !handled {
-                    anyhow::bail!("Key config '{}' tidak dikenali. Pilihan: default_provider, auto_confirm, groq_api_key, gemini_api_key, openrouter_api_key, deepseek_api_key, github_token, sambanova_api_key, mistral_api_key, ollama_base_url, openai_api_key, anthropic_api_key, atau <custom>_model / <custom>_api_key.", key);
+                    anyhow::bail!("Key config '{}' tidak dikenali. Pilihan: default_provider, permission_mode, auto_confirm, exa_api_key, groq_api_key, gemini_api_key, openrouter_api_key, deepseek_api_key, github_token, sambanova_api_key, mistral_api_key, ollama_base_url, openai_api_key, anthropic_api_key, atau <custom>_model / <custom>_api_key.", key);
                 }
             }
         }
@@ -499,7 +935,6 @@ impl Config {
 
         if Self::is_builtin_provider(&p) {
             return match p.as_str() {
-                "lontar-free" => Some("anonymous".to_string()),
                 "groq" => non_empty(&self.groq_api_key),
                 "gemini" => non_empty(&self.gemini_api_key),
                 "openrouter" => non_empty(&self.openrouter_api_key),
@@ -522,7 +957,6 @@ impl Config {
         let p = Self::canonical_provider_name(provider);
         if Self::is_builtin_provider(&p) {
             return match p.as_str() {
-                "lontar-free" => self.lontar_free_model.clone(),
                 "groq" => self.groq_model.clone(),
                 "gemini" => self.gemini_model.clone(),
                 "openrouter" => self.openrouter_model.clone(),
@@ -567,11 +1001,146 @@ impl Config {
             api_key: api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             model: model.trim().to_string(),
         };
-        self.custom_providers.insert(key, entry);
+        self.custom_providers.insert(key.clone(), entry);
+        self.record_recent_model_in_memory(&key, model);
+    }
+
+    /// Remove stored API credentials, custom endpoint definition, synced models, and recent history for a provider.
+    pub fn disconnect_provider_in_memory(&mut self, provider: &str) -> Result<bool> {
+        let canonical = Self::canonical_provider_name(provider);
+        let mut removed = false;
+
+        match canonical.as_str() {
+            "groq" => if self.groq_api_key.take().is_some() { removed = true; },
+            "gemini" => if self.gemini_api_key.take().is_some() { removed = true; },
+            "openrouter" => if self.openrouter_api_key.take().is_some() { removed = true; },
+            "deepseek" => if self.deepseek_api_key.take().is_some() { removed = true; },
+            "github" => if self.github_token.take().is_some() { removed = true; },
+            "sambanova" => if self.sambanova_api_key.take().is_some() { removed = true; },
+            "mistral" => if self.mistral_api_key.take().is_some() { removed = true; },
+            "ollama" => if self.ollama_base_url.take().is_some() { removed = true; },
+            "openai" => if self.openai_api_key.take().is_some() { removed = true; },
+            "anthropic" => if self.anthropic_api_key.take().is_some() { removed = true; },
+            _ => {}
+        }
+
+        if self.custom_providers.remove(&canonical).is_some() {
+            removed = true;
+        }
+        if self.synced_models.remove(&canonical).is_some() {
+            removed = true;
+        }
+
+        let prev_recent = self.recent_models.len();
+        self.recent_models
+            .retain(|r| Self::canonical_provider_name(&r.provider_id) != canonical);
+        if self.recent_models.len() != prev_recent {
+            removed = true;
+        }
+
+        if self.default_provider.eq_ignore_ascii_case(&canonical) {
+            self.default_provider = self
+                .first_configured_provider()
+                .unwrap_or_else(|| "groq".to_string());
+        }
+
+        Ok(removed)
+    }
+
+    pub fn disconnect_provider(&mut self, provider: &str) -> Result<bool> {
+        let removed = self.disconnect_provider_in_memory(provider)?;
+        self.save()?;
+        Ok(removed)
+    }
+
+    /// Remove a single AI model from `recent_models`, `synced_models`, or hide static/custom fallback entries.
+    pub fn remove_model_in_memory(&mut self, provider: &str, model: &str) -> Result<bool> {
+        let canonical = Self::canonical_provider_name(provider);
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Nama model tidak boleh kosong");
+        }
+
+        let mut removed = false;
+        let prev_recent = self.recent_models.len();
+        self.recent_models.retain(|r| {
+            !(Self::canonical_provider_name(&r.provider_id) == canonical
+                && r.model_id.eq_ignore_ascii_case(trimmed))
+        });
+        if self.recent_models.len() != prev_recent {
+            removed = true;
+        }
+
+        let mut remaining_first: Option<String> = None;
+        if let Some(list) = self.synced_models.get_mut(&canonical) {
+            let prev = list.len();
+            list.retain(|m| !m.eq_ignore_ascii_case(trimmed));
+            if list.len() != prev {
+                removed = true;
+            }
+            remaining_first = list.first().cloned();
+            if list.is_empty() {
+                self.synced_models.remove(&canonical);
+            }
+        }
+
+        let custom_matched = self
+            .custom_providers
+            .get(&canonical)
+            .map(|c| c.model.eq_ignore_ascii_case(trimmed))
+            .unwrap_or(false);
+        if custom_matched {
+            if let Some(ref next_m) = remaining_first {
+                if let Some(custom) = self.custom_providers.get_mut(&canonical) {
+                    custom.model = next_m.clone();
+                }
+            }
+            removed = true;
+        }
+
+        let needs_hide = Self::is_builtin_provider(&canonical) || (custom_matched && remaining_first.is_none());
+        if needs_hide && !self.is_model_hidden(&canonical, trimmed) {
+            self.hidden_models.push(RecentModelEntry {
+                provider_id: canonical.clone(),
+                model_id: trimmed.to_string(),
+            });
+            removed = true;
+        }
+
+        if self.get_model(&canonical).eq_ignore_ascii_case(trimmed) {
+            if let Some(next_m) = remaining_first {
+                self.set_provider_model_in_memory(&canonical, &next_m);
+            }
+        }
+
+        Ok(removed)
+    }
+
+    pub fn remove_model(&mut self, provider: &str, model: &str) -> Result<bool> {
+        let removed = self.remove_model_in_memory(provider, model)?;
+        self.save()?;
+        Ok(removed)
     }
 
     pub fn set_custom_provider(&mut self, name: &str, base_url: &str, api_key: Option<&str>, model: &str) -> Result<()> {
         self.set_custom_provider_in_memory(name, base_url, api_key, model);
+        self.save()
+    }
+
+    pub fn get_skill_mode(&self, name: &str) -> SkillActivation {
+        let key = name.trim().to_lowercase();
+        self.skill_modes.get(&key).copied().unwrap_or(SkillActivation::Auto)
+    }
+
+    pub fn set_skill_mode_in_memory(&mut self, name: &str, mode: SkillActivation) {
+        let key = name.trim().to_lowercase();
+        if !key.is_empty() {
+            self.skill_modes.insert(key, mode);
+        }
+    }
+
+    pub fn set_skill_mode_and_save(&mut self, name: &str, mode: SkillActivation) -> Result<()> {
+        self.set_skill_mode_in_memory(name, mode);
         self.save()
     }
 }

@@ -1,0 +1,1407 @@
+use anyhow::Result;
+use crossterm::{
+    event::{DisableMouseCapture, PopKeyboardEnhancementFlags},
+    execute,
+    terminal::{disable_raw_mode, LeaveAlternateScreen},
+};
+use ratatui::{
+    layout::Rect,
+    style::{Color, Style},
+    text::Line,
+};
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Instant;
+use uuid::Uuid;
+
+use crate::agent::{Agent, ToolConfirmRequest};
+use crate::config::{Config, PermissionMode, SkillActivation};
+use crate::db::{Database, DbMediaAsset, DbSession};
+use crate::media::{MediaEngine, MediaMetadata};
+use crate::provider::{FailoverInfo, TokenUsage};
+use crate::router::{HealthRegistry, LlmRouter};
+use crate::session::{MediaAttachment, Session, SessionHeader, SessionStore};
+use crate::skills;
+use crate::tools::ToolRegistry;
+
+use super::clipboard::{copy_to_clipboard, format_all_messages_for_copy, last_assistant_message_text};
+use super::models::MODEL_CHOICES;
+use super::{
+    mode_color_by_name, mode_name_normalized, COLOR_BUILD, COLOR_PLAN, COLOR_STUDY,
+    PLACEHOLDERS, TIPS,
+};
+
+pub(crate) struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        let _ = stdout.write_all(b"\x1b[?1007l");
+        let _ = stdout.flush();
+        let _ = execute!(
+            stdout,
+            PopKeyboardEnhancementFlags,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
+        let _ = disable_raw_mode();
+    }
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum AppMode {
+    Build,
+    Plan,
+    Study,
+}
+
+impl AppMode {
+    pub fn name(&self) -> &'static str {
+        match self {
+            AppMode::Build => "Build",
+            AppMode::Plan => "Plan",
+            AppMode::Study => "Study",
+        }
+    }
+
+    pub fn color(&self) -> Color {
+        match self {
+            AppMode::Build => COLOR_BUILD,
+            AppMode::Plan => COLOR_PLAN,
+            AppMode::Study => COLOR_STUDY,
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            AppMode::Build => AppMode::Plan,
+            AppMode::Plan => AppMode::Study,
+            AppMode::Study => AppMode::Build,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatMessageItem {
+    pub sender: String,
+    pub text: String,
+    pub reasoning: Option<String>,
+    pub tokens: Option<u64>,
+    pub mode_name: String,
+    pub mode_color: Color,
+    pub model_info: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct QueuedPrompt {
+    pub prompt: String,
+    pub mode: String,
+    pub artifact_path: Option<&'static str>,
+    pub display_text: String,
+}
+
+pub struct TuiApp {
+    pub session: Session,
+    pub input: String,
+    pub cursor_position: usize,
+    pub slash_selected_index: usize,
+    pub messages: Vec<ChatMessageItem>,
+    pub grounded_docs: Vec<(String, String, i64)>, // (path, type, chunks)
+    pub tasklist: Vec<(bool, String)>,
+    pub active_provider: String,
+    pub active_model: String,
+    pub mode: AppMode,
+    pub scroll_offset_from_bottom: usize,
+    pub max_scroll: usize,
+    pub should_quit: bool,
+    pub agent: Agent,
+    // Modals
+    pub show_commands_modal: bool,
+    pub command_search: String,
+    pub selected_command_index: usize,
+    pub palette_scroll_offset: usize,
+
+    pub show_models_modal: bool,
+    pub model_search: String,
+    pub selected_model_index: usize,
+    pub model_scroll_offset: usize,
+
+    pub show_sessions_modal: bool,
+    pub session_search: String,
+    pub selected_session_index: usize,
+    pub session_scroll_offset: usize,
+    pub sessions_list: Vec<SessionHeader>,
+    pub batch_selected_session_ids: std::collections::HashSet<String>,
+    pub pending_session_delete: Option<SessionDeleteConfirm>,
+    pub pending_model_delete: Option<ModelDeleteConfirm>,
+
+    pub show_sources_modal: bool,
+    pub pending_ctrl_x: bool,
+
+    // Permissions, Skills & Endpoints/Usage Modals
+    pub show_permissions_modal: bool,
+    pub selected_permission_index: usize,
+    pub show_usage_modal: bool,
+    pub usage_scroll_offset: usize,
+    pub show_skills_modal: bool,
+    pub selected_skill_index: usize,
+    pub skills_scroll_offset: usize,
+    pub skills_list: Vec<skills::AgentSkill>,
+
+    // Live `@` file picker index
+    pub at_selected_index: usize,
+
+    // Connect Provider Modal
+    pub show_connect_modal: bool,
+    pub connect_provider_id: String,
+    pub connect_model_id: String,
+    pub connect_api_key_input: String,
+    pub connect_cursor_position: usize,
+
+    // Async Loading, Prompt Queue & Interrupt
+    pub is_loading: bool,
+    pub loading_started_at: Option<Instant>,
+    pub prompt_queue: std::collections::VecDeque<QueuedPrompt>,
+    pub interrupt_armed: bool,
+    pub armed_time: Option<Instant>,
+    pub spinner_frame: usize,
+    pub pending_confirm: Option<PendingConfirmState>,
+
+    // Telemetry & Endpoint Health
+    pub session_usage: TokenUsage,
+    pub health: Arc<std::sync::Mutex<HealthRegistry>>,
+
+    // Clickable Links, Selection & Clipboard
+    pub rendered_chat_area: Rect,
+    pub rendered_chat_scroll_y: usize,
+    pub rendered_visual_lines: Vec<String>,
+    pub rendered_click_targets: Vec<ClickTarget>,
+    pub selection_anchor: Option<(usize, usize)>,
+    pub selection_cursor: Option<(usize, usize)>,
+    pub is_dragging_selection: bool,
+    pub clipboard_notice: Option<(String, Instant)>,
+
+    // Error & Timing
+    pub api_error: Option<String>,
+    pub start_time: Instant,
+
+    // Media Attachments & Inspector
+    pub pending_media: Vec<MediaAttachment>,
+    pub queued_media: std::collections::VecDeque<Vec<MediaAttachment>>,
+    pub session_media: Vec<DbMediaAsset>,
+    pub show_media_modal: bool,
+    pub selected_media_index: usize,
+    pub media_preview_lines: Vec<Line<'static>>,
+    pub media_preview_path: Option<String>,
+    pub media_preview_meta: Option<MediaMetadata>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickAction {
+    OpenUrl(String),
+    CopyText(String, &'static str),
+}
+
+#[derive(Debug, Clone)]
+pub struct ClickTarget {
+    pub row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub action: ClickAction,
+}
+
+#[derive(Debug, Clone)]
+pub struct RichSpan {
+    pub text: String,
+    pub style: Style,
+    pub action: Option<ClickAction>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionDeleteConfirm {
+    pub ids: Vec<String>,
+    pub names: Vec<String>,
+    pub is_batch: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelDeleteConfirm {
+    pub provider_id: String,
+    pub model_id: String,
+    pub delete_connection: bool,
+}
+
+pub struct PendingConfirmState {
+    pub request: ToolConfirmRequest,
+    pub responder: tokio::sync::oneshot::Sender<bool>,
+    pub scroll_offset: usize,
+    pub max_scroll: usize,
+}
+
+impl TuiApp {
+    pub fn new(session: Session, config: Config, cli_yes: bool) -> Result<Self> {
+        let mut provider_name = Config::canonical_provider_name(&session.provider);
+        let mut model_name = session.model.clone();
+
+        // Use user's first configured provider if session provider has no API key (never fallback to lontar-free)
+        if !config.has_configured_provider(&provider_name) {
+            if let Some(first) = config.first_configured_provider() {
+                provider_name = first.clone();
+                model_name = config.get_model(&first);
+            }
+        }
+
+        let health = Arc::new(std::sync::Mutex::new(HealthRegistry::default()));
+        let mut router = LlmRouter::with_health(&provider_name, Some(&model_name), &config, health.clone())?;
+        router.quiet = true;
+        let tools = ToolRegistry::new();
+        let mut agent = Agent::with_options(Arc::new(router), tools, config.clone(), cli_yes, true);
+        agent.health = health.clone();
+        agent
+            .config
+            .record_recent_model_in_memory(&provider_name, &model_name);
+
+        // Load existing messages - strictly ignore internal system prompts
+        let mut messages = Vec::new();
+        for msg in &session.messages {
+            if msg.role == "system" {
+                continue;
+            }
+            let sender = match msg.role.as_str() {
+                "user" => "User",
+                "assistant" => "Lontar",
+                "tool" => "Tool",
+                _ => continue,
+            };
+            if let Some(content) = &msg.content {
+                if content.starts_with("=== GROUNDED CONTEXT") && sender == "User" {
+                    continue;
+                }
+                let mode_str = msg.mode.as_deref().unwrap_or("build");
+                let mode_color = mode_color_by_name(mode_str);
+                let mode_name = mode_name_normalized(mode_str);
+                let model_info = msg.model_attribution.clone().unwrap_or_else(|| {
+                    format!("{} {}", session.model, session.provider)
+                });
+                messages.push(ChatMessageItem {
+                    sender: sender.to_string(),
+                    text: content.clone(),
+                    reasoning: None,
+                    tokens: None,
+                    mode_name: mode_name.to_string(),
+                    mode_color,
+                    model_info,
+                });
+            }
+        }
+
+        // Load documents & media assets from SQLite
+        let mut grounded_docs = Vec::new();
+        let mut session_media = Vec::new();
+        if let Ok(db) = Database::open_default() {
+            if let Ok(docs) = db.list_documents(&session.id) {
+                for d in docs {
+                    grounded_docs.push((d.file_path, d.file_type, d.chunk_count));
+                }
+            }
+            if let Ok(assets) = db.list_media_assets(&session.id) {
+                session_media = assets;
+            }
+        }
+
+        let tasklist = vec![
+            (true, "Inisialisasi Arsitektur Lontar CLI Rust".to_string()),
+            (true, "Setup SQLite CRUD Database (Sessions, Docs, Logs)".to_string()),
+            (true, "Konfigurasi Multi-Provider LLM Router & Auto-Switch".to_string()),
+            (true, "Implementasi Grounding Dokumen NotebookLM & Web Examine".to_string()),
+            (true, "Antarmuka Naskah Folio, Permissions & Prompt Queue".to_string()),
+            (false, "Eksplorasi Tugas & Coding Baru Pengguna".to_string()),
+        ];
+
+        let has_key = agent.config.has_configured_provider(&provider_name);
+        let api_error = if has_key {
+            None
+        } else {
+            Some(format!(
+                "✖ API key '{}' belum diset. Tekan Ctrl+X m -> Ctrl+A untuk pasang API key atau /custom.",
+                provider_name
+            ))
+        };
+
+        let sessions_list = SessionStore::list().unwrap_or_default();
+
+        Ok(Self {
+            session,
+            input: String::new(),
+            cursor_position: 0,
+            slash_selected_index: 0,
+            messages,
+            grounded_docs,
+            tasklist,
+            active_provider: provider_name,
+            active_model: model_name,
+            mode: AppMode::Build,
+            scroll_offset_from_bottom: 0,
+            max_scroll: 0,
+            should_quit: false,
+            agent,
+            show_commands_modal: false,
+            command_search: String::new(),
+            selected_command_index: 0,
+            palette_scroll_offset: 0,
+            show_models_modal: false,
+            model_search: String::new(),
+            selected_model_index: 0,
+            model_scroll_offset: 0,
+            show_sessions_modal: false,
+            session_search: String::new(),
+            selected_session_index: 0,
+            session_scroll_offset: 0,
+            sessions_list,
+            batch_selected_session_ids: std::collections::HashSet::new(),
+            pending_session_delete: None,
+            pending_model_delete: None,
+            show_sources_modal: false,
+            pending_ctrl_x: false,
+            show_permissions_modal: false,
+            selected_permission_index: 1,
+            show_usage_modal: false,
+            usage_scroll_offset: 0,
+            show_skills_modal: false,
+            selected_skill_index: 0,
+            skills_scroll_offset: 0,
+            skills_list: skills::load_all_skills(),
+            at_selected_index: 0,
+            show_connect_modal: false,
+            connect_provider_id: String::new(),
+            connect_model_id: String::new(),
+            connect_api_key_input: String::new(),
+            connect_cursor_position: 0,
+            is_loading: false,
+            loading_started_at: None,
+            prompt_queue: std::collections::VecDeque::new(),
+            interrupt_armed: false,
+            armed_time: None,
+            spinner_frame: 0,
+            pending_confirm: None,
+            session_usage: TokenUsage::default(),
+            health,
+            rendered_chat_area: Rect::default(),
+            rendered_chat_scroll_y: 0,
+            rendered_visual_lines: Vec::new(),
+            rendered_click_targets: Vec::new(),
+            selection_anchor: None,
+            selection_cursor: None,
+            is_dragging_selection: false,
+            clipboard_notice: None,
+            api_error,
+            start_time: Instant::now(),
+            pending_media: Vec::new(),
+            queued_media: std::collections::VecDeque::new(),
+            session_media,
+            show_media_modal: false,
+            selected_media_index: 0,
+            media_preview_lines: Vec::new(),
+            media_preview_path: None,
+            media_preview_meta: None,
+        })
+    }
+
+    /// Persist user-chosen provider and model permanently to `config.toml` and active session.
+    pub fn persist_active_provider(&mut self, provider: &str, model: Option<&str>) {
+        let canonical = Config::canonical_provider_name(provider);
+        let resolved_model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| self.agent.config.get_model(&canonical));
+
+        let _ = self
+            .agent
+            .config
+            .activate_provider_and_save(&canonical, Some(&resolved_model));
+        self.active_provider = canonical.clone();
+        self.active_model = resolved_model.clone();
+        self.agent.update_provider(&canonical, Some(&resolved_model));
+        self.session.provider = canonical;
+        self.session.model = resolved_model;
+        let _ = SessionStore::save(&self.session);
+        self.api_error = None;
+    }
+
+    pub fn record_active_model_used(&mut self, persist: bool) {
+        if persist {
+            let _ = self
+                .agent
+                .config
+                .record_recent_model_and_save(&self.active_provider, &self.active_model);
+        } else {
+            self.agent
+                .config
+                .record_recent_model_in_memory(&self.active_provider, &self.active_model);
+        }
+    }
+
+    pub fn disconnect_provider_connection_with_save(
+        &mut self,
+        provider: &str,
+        persist: bool,
+    ) -> Result<String> {
+        let canonical = Config::canonical_provider_name(provider);
+        let removed = if persist {
+            self.agent.config.disconnect_provider(&canonical)?
+        } else {
+            self.agent.config.disconnect_provider_in_memory(&canonical)?
+        };
+
+        if let Ok(mut reg) = self.health.lock() {
+            reg.entries
+                .retain(|(p, _), _| !Config::canonical_provider_name(p).eq_ignore_ascii_case(&canonical));
+        }
+
+        if Config::canonical_provider_name(&self.active_provider).eq_ignore_ascii_case(&canonical) {
+            let next_prov = self.agent.config.default_provider.clone();
+            let next_mdl = self.agent.config.get_model(&next_prov);
+            self.active_provider = next_prov.clone();
+            self.active_model = next_mdl.clone();
+            self.agent.update_provider(&next_prov, Some(&next_mdl));
+            self.session.provider = next_prov;
+            self.session.model = next_mdl;
+            if persist {
+                let _ = SessionStore::save(&self.session);
+            }
+        }
+
+        let len = self.get_filtered_models().len();
+        if len == 0 {
+            self.selected_model_index = 0;
+            self.model_scroll_offset = 0;
+        } else if self.selected_model_index >= len {
+            self.selected_model_index = len - 1;
+            self.model_scroll_offset = self.model_scroll_offset.min(self.selected_model_index);
+        }
+
+        if removed {
+            Ok(format!(
+                "✔ Koneksi API '{}' (API key, custom URL & cache model) berhasil dihapus.",
+                canonical
+            ))
+        } else {
+            Ok(format!(
+                "ℹ Tidak ada koneksi aktif yang tersimpan untuk '{}'.",
+                canonical
+            ))
+        }
+    }
+
+    pub fn remove_ai_model_with_save(
+        &mut self,
+        provider: &str,
+        model: &str,
+        persist: bool,
+    ) -> Result<String> {
+        let canonical = Config::canonical_provider_name(provider);
+        let trimmed = model.trim();
+        let _ = if persist {
+            self.agent.config.remove_model(&canonical, trimmed)?
+        } else {
+            self.agent.config.remove_model_in_memory(&canonical, trimmed)?
+        };
+
+        if let Ok(mut reg) = self.health.lock() {
+            reg.entries.remove(&(canonical.clone(), trimmed.to_string()));
+        }
+
+        let is_active_target = Config::canonical_provider_name(&self.active_provider)
+            .eq_ignore_ascii_case(&canonical)
+            && self.active_model.eq_ignore_ascii_case(trimmed);
+        if is_active_target {
+            let candidates = self.get_filtered_models();
+            if let Some(next_item) = candidates
+                .iter()
+                .find(|m| Config::canonical_provider_name(&m.provider_id) == canonical)
+                .or_else(|| candidates.first())
+            {
+                let next_p = Config::canonical_provider_name(&next_item.provider_id);
+                let next_m = next_item.model_id.clone();
+                if persist {
+                    self.agent.config.activate_provider_and_save(&next_p, Some(&next_m))?;
+                } else {
+                    self.agent.config.activate_provider_in_memory(&next_p, Some(&next_m));
+                }
+                self.active_provider = next_p.clone();
+                self.active_model = next_m.clone();
+                self.agent.update_provider(&next_p, Some(&next_m));
+                self.session.provider = next_p;
+                self.session.model = next_m;
+                if persist {
+                    let _ = SessionStore::save(&self.session);
+                }
+            }
+        }
+
+        let len = self.get_filtered_models().len();
+        if len == 0 {
+            self.selected_model_index = 0;
+            self.model_scroll_offset = 0;
+        } else if self.selected_model_index >= len {
+            self.selected_model_index = len - 1;
+            self.model_scroll_offset = self.model_scroll_offset.min(self.selected_model_index);
+        }
+
+        Ok(format!(
+            "✔ Model '{}' ({}) berhasil dihapus dari daftar.",
+            trimmed, canonical
+        ))
+    }
+
+    /// Reflect automatic model/provider failover in UI state, sync any newly discovered models,
+    /// and notify the user cleanly.
+    pub fn apply_failover(&mut self, failover: Option<FailoverInfo>) -> String {
+        self.apply_failover_with_save(failover, true)
+    }
+
+    pub fn apply_failover_with_save(&mut self, failover: Option<FailoverInfo>, persist: bool) -> String {
+        if let Some(info) = failover {
+            self.active_provider = info.to_provider.clone();
+            self.active_model = info.to_model.clone();
+            self.agent.update_provider(&info.to_provider, Some(&info.to_model));
+            self.session.provider = info.to_provider.clone();
+            self.session.model = info.to_model.clone();
+            if persist {
+                let _ = SessionStore::save(&self.session);
+            }
+
+            let mut synced_count = 0usize;
+            if let Some(ref discovered) = info.discovered_models {
+                let canonical = Config::canonical_provider_name(&info.to_provider);
+                let baseline_static: Vec<&str> = MODEL_CHOICES
+                    .iter()
+                    .filter(|m| Config::canonical_provider_name(m.provider_id) == canonical)
+                    .map(|m| m.model_id)
+                    .collect();
+
+                if persist {
+                    let _ = self.agent.config.sync_provider_models(&canonical, discovered, &baseline_static);
+                    let _ = self.agent.config.activate_provider_and_save(&canonical, Some(&info.to_model));
+                } else {
+                    self.agent.config.sync_provider_models_in_memory(&canonical, discovered, &baseline_static);
+                    self.agent.config.activate_provider_in_memory(&canonical, Some(&info.to_model));
+                }
+                synced_count = discovered.len();
+            } else if info.from_provider.eq_ignore_ascii_case(&info.to_provider)
+                && info.reason.contains("tidak tersedia")
+            {
+                if persist {
+                    let _ = self.agent.config.activate_provider_and_save(&info.to_provider, Some(&info.to_model));
+                } else {
+                    self.agent.config.activate_provider_in_memory(&info.to_provider, Some(&info.to_model));
+                }
+            }
+
+            let sync_note = if synced_count > 0 {
+                format!(" Daftar {} model di menu Select Model otomatis diperbarui.", synced_count)
+            } else {
+                String::new()
+            };
+            self.messages.push(ChatMessageItem {
+                sender: "System".to_string(),
+                text: format!(
+                    "↻ Auto-switch: '{}' ({}) {}, otomatis beralih ke '{}' ({}).{}",
+                    info.from_model, info.from_provider, info.reason, info.to_model, info.to_provider, sync_note
+                ),
+                reasoning: None,
+                tokens: None,
+                mode_name: self.mode.name().to_string(),
+                mode_color: self.mode.color(),
+                model_info: format!("{} {}", info.to_model, info.to_provider),
+            });
+        }
+        format!("{} {}", self.active_model, self.active_provider)
+    }
+
+    /// Synchronize fetched models for `provider`: add live chat models, remove undetected static ones,
+    /// and update the active model if the previous default is no longer available on the API.
+    pub fn apply_fetched_models_with_save(
+        &mut self,
+        provider: &str,
+        raw_models: &[String],
+        persist: bool,
+    ) -> String {
+        if raw_models.is_empty() {
+            return format!("Tidak ditemukan model aktif dari endpoint provider '{}'.", provider);
+        }
+
+        let canonical = Config::canonical_provider_name(provider);
+        let prev_active_model = self.agent.config.get_model(&canonical);
+
+        let filtered_chat: Vec<String> = raw_models
+            .iter()
+            .filter(|m| crate::provider::is_likely_chat_model(m))
+            .cloned()
+            .collect();
+        let skipped_non_chat = raw_models.len().saturating_sub(filtered_chat.len());
+        let chat_models = if filtered_chat.is_empty() {
+            raw_models.to_vec()
+        } else {
+            filtered_chat
+        };
+
+        let baseline_static: Vec<&str> = MODEL_CHOICES
+            .iter()
+            .filter(|m| Config::canonical_provider_name(m.provider_id) == canonical)
+            .map(|m| m.model_id)
+            .collect();
+
+        let outcome = if persist {
+            self.agent
+                .config
+                .sync_provider_models(&canonical, &chat_models, &baseline_static)
+                .unwrap_or_else(|_| {
+                    self.agent
+                        .config
+                        .sync_provider_models_in_memory(&canonical, &chat_models, &baseline_static)
+                })
+        } else {
+            self.agent
+                .config
+                .sync_provider_models_in_memory(&canonical, &chat_models, &baseline_static)
+        };
+
+        if let Some(ref new_default) = outcome.switched_default_to {
+            if Config::canonical_provider_name(&self.active_provider) == canonical {
+                self.active_model = new_default.clone();
+                self.session.model = new_default.clone();
+                self.agent.update_provider(&canonical, Some(new_default));
+                if persist {
+                    let _ = SessionStore::save(&self.session);
+                }
+            }
+        }
+
+        let mut lines = Vec::new();
+        let skip_note = if skipped_non_chat > 0 {
+            format!(" ({} non-chat seperti TTS/Whisper/Guard dilewati)", skipped_non_chat)
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "✔ Sync selesai! {} model chat aktif dari '{}' disimpan{}:",
+            outcome.total_live, canonical, skip_note
+        ));
+
+        for m in chat_models.iter().take(10) {
+            lines.push(format!("• `{}`", m));
+        }
+        if chat_models.len() > 10 {
+            lines.push(format!("...dan {} model lainnya.", chat_models.len() - 10));
+        }
+
+        if !outcome.added.is_empty() {
+            lines.push(format!(
+                "+ Ditambahkan ({}): {}",
+                outcome.added.len(),
+                outcome.added.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if !outcome.removed.is_empty() {
+            lines.push(format!(
+                "- Dihapus karena tidak tersedia ({}): {}",
+                outcome.removed.len(),
+                outcome.removed.join(", ")
+            ));
+        }
+        if let Some(new_default) = outcome.switched_default_to {
+            lines.push(format!(
+                "↻ Model default '{}' diperbarui otomatis: `{}` → `{}`",
+                canonical, prev_active_model, new_default
+            ));
+        }
+        lines.push("💡 Daftar model di Select Model (`ctrl+x m`) & auto-failover sudah otomatis terupdate.".to_string());
+        lines.join("\n")
+    }
+
+    pub fn scroll_up(&mut self, delta: usize) {
+        self.scroll_offset_from_bottom = (self.scroll_offset_from_bottom + delta).min(self.max_scroll);
+    }
+
+    pub fn scroll_down(&mut self, delta: usize) {
+        self.scroll_offset_from_bottom = self.scroll_offset_from_bottom.saturating_sub(delta);
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_offset_from_bottom = 0;
+    }
+
+    pub fn refresh_docs(&mut self) {
+        if let Ok(db) = Database::open_default() {
+            if let Ok(docs) = db.list_documents(&self.session.id) {
+                self.grounded_docs.clear();
+                for d in docs {
+                    self.grounded_docs.push((d.file_path, d.file_type, d.chunk_count));
+                }
+            }
+            if let Ok(assets) = db.list_media_assets(&self.session.id) {
+                self.session_media = assets;
+            }
+        }
+    }
+
+    pub fn refresh_media(&mut self) {
+        if let Ok(db) = Database::open_default() {
+            if let Ok(assets) = db.list_media_assets(&self.session.id) {
+                self.session_media = assets;
+            }
+        }
+    }
+
+    pub fn refresh_sessions(&mut self) {
+        self.sessions_list = SessionStore::list().unwrap_or_default();
+    }
+
+    pub fn start_new_session(&mut self) -> Result<()> {
+        let new_sess = SessionStore::create(None, self.active_provider.clone(), self.active_model.clone())?;
+        if let Ok(db) = Database::open_default() {
+            let _ = db.insert_session(&DbSession {
+                id: new_sess.id.clone(),
+                name: new_sess.name.clone(),
+                created_at: new_sess.created_at.to_rfc3339(),
+                updated_at: new_sess.updated_at.to_rfc3339(),
+                provider: new_sess.provider.clone(),
+                model: new_sess.model.clone(),
+                total_tokens: 0,
+            });
+        }
+        self.session = new_sess;
+        self.messages.clear();
+        self.input.clear();
+        self.cursor_position = 0;
+        self.slash_selected_index = 0;
+        self.scroll_to_bottom();
+        self.api_error = None;
+        self.show_commands_modal = false;
+        self.show_models_modal = false;
+        self.show_sessions_modal = false;
+        self.show_sources_modal = false;
+        self.show_connect_modal = false;
+        self.show_permissions_modal = false;
+        self.show_usage_modal = false;
+        self.pending_ctrl_x = false;
+        self.is_loading = false;
+        self.loading_started_at = None;
+        self.clear_prompt_queue();
+        self.pending_media.clear();
+        self.grounded_docs.clear();
+        self.session_media.clear();
+        self.show_media_modal = false;
+        self.media_preview_lines.clear();
+        self.media_preview_path = None;
+        self.media_preview_meta = None;
+        self.interrupt_armed = false;
+        self.armed_time = None;
+        self.pending_confirm = None;
+        self.session_usage = TokenUsage::default();
+        self.refresh_sessions();
+        Ok(())
+    }
+
+    pub fn load_selected_session(&mut self, session_id: &str) -> Result<()> {
+        let loaded = SessionStore::load(session_id)?;
+        self.session = loaded.clone();
+        self.messages.clear();
+
+        for msg in &loaded.messages {
+            if msg.role == "system" {
+                continue;
+            }
+            let sender = match msg.role.as_str() {
+                "user" => "User",
+                "assistant" => "Lontar",
+                "tool" => "Tool",
+                _ => continue,
+            };
+            if let Some(content) = &msg.content {
+                if content.starts_with("=== GROUNDED CONTEXT") && sender == "User" {
+                    continue;
+                }
+                let mode_str = msg.mode.as_deref().unwrap_or("build");
+                let mode_color = mode_color_by_name(mode_str);
+                let mode_name = mode_name_normalized(mode_str);
+                let model_info = msg.model_attribution.clone().unwrap_or_else(|| {
+                    format!("{} {}", loaded.model, loaded.provider)
+                });
+                self.messages.push(ChatMessageItem {
+                    sender: sender.to_string(),
+                    text: content.clone(),
+                    reasoning: None,
+                    tokens: None,
+                    mode_name: mode_name.to_string(),
+                    mode_color,
+                    model_info,
+                });
+            }
+        }
+
+        self.active_provider = loaded.provider.clone();
+        self.active_model = loaded.model.clone();
+        self.agent.update_provider(&loaded.provider, Some(&loaded.model));
+        self.refresh_docs();
+        self.input.clear();
+        self.cursor_position = 0;
+        self.scroll_to_bottom();
+        self.api_error = None;
+        self.show_sessions_modal = false;
+        self.show_connect_modal = false;
+        self.show_permissions_modal = false;
+        self.show_usage_modal = false;
+        self.is_loading = false;
+        self.loading_started_at = None;
+        self.clear_prompt_queue();
+        self.pending_media.clear();
+        self.show_media_modal = false;
+        self.media_preview_lines.clear();
+        self.media_preview_path = None;
+        self.media_preview_meta = None;
+        self.interrupt_armed = false;
+        self.armed_time = None;
+        self.pending_confirm = None;
+        Ok(())
+    }
+
+    pub fn delete_selected_session(&mut self, session_id: &str) -> Result<()> {
+        let _ = SessionStore::delete(session_id);
+        if let Ok(db) = Database::open_default() {
+            let _ = db.delete_session(session_id);
+        }
+        self.batch_selected_session_ids.remove(session_id);
+        self.refresh_sessions();
+        if self.session.id == session_id {
+            self.start_new_session()?;
+        }
+        Ok(())
+    }
+
+    pub fn ensure_session_title_from_prompt(&mut self, raw_prompt: &str) {
+        if SessionStore::is_unnamed_or_code(&self.session.name) {
+            let new_title = SessionStore::summarize_title_from_prompt(raw_prompt);
+            self.session.name = new_title.clone();
+            let _ = SessionStore::save(&self.session);
+            if let Ok(db) = Database::open_default() {
+                let _ = db.update_session_name(&self.session.id, &new_title);
+            }
+            self.refresh_sessions();
+        }
+    }
+
+    pub fn open_sessions_modal(&mut self) {
+        self.close_all_modals();
+        self.show_sessions_modal = true;
+        self.session_search.clear();
+        self.selected_session_index = 0;
+        self.session_scroll_offset = 0;
+        self.pending_session_delete = None;
+        self.batch_selected_session_ids.clear();
+        self.refresh_sessions();
+    }
+
+    pub fn toggle_batch_select_session(&mut self, session_id: &str) {
+        if self.batch_selected_session_ids.contains(session_id) {
+            self.batch_selected_session_ids.remove(session_id);
+        } else {
+            self.batch_selected_session_ids.insert(session_id.to_string());
+        }
+    }
+
+    pub fn toggle_batch_select_all_visible(&mut self) {
+        let visible_ids: Vec<String> = self
+            .get_filtered_sessions()
+            .into_iter()
+            .map(|s| s.id.clone())
+            .collect();
+        if visible_ids.is_empty() {
+            return;
+        }
+        let all_selected = visible_ids
+            .iter()
+            .all(|id| self.batch_selected_session_ids.contains(id));
+        if all_selected {
+            for id in visible_ids {
+                self.batch_selected_session_ids.remove(&id);
+            }
+        } else {
+            for id in visible_ids {
+                self.batch_selected_session_ids.insert(id);
+            }
+        }
+    }
+
+    pub fn request_delete_sessions_confirmation(&mut self) {
+        if !self.batch_selected_session_ids.is_empty() {
+            let mut ids = Vec::new();
+            let mut names = Vec::new();
+            for s in &self.sessions_list {
+                if self.batch_selected_session_ids.contains(&s.id) {
+                    ids.push(s.id.clone());
+                    names.push(SessionStore::display_name(&s.name).to_string());
+                }
+            }
+            if !ids.is_empty() {
+                self.pending_session_delete = Some(SessionDeleteConfirm {
+                    ids,
+                    names,
+                    is_batch: true,
+                });
+                return;
+            }
+        }
+
+        let target = {
+            let filtered = self.get_filtered_sessions();
+            filtered
+                .get(self.selected_session_index)
+                .map(|s| (s.id.clone(), SessionStore::display_name(&s.name).to_string()))
+        };
+        if let Some((id, name)) = target {
+            self.pending_session_delete = Some(SessionDeleteConfirm {
+                ids: vec![id],
+                names: vec![name],
+                is_batch: false,
+            });
+        }
+    }
+
+    pub fn confirm_delete_sessions(&mut self) -> Result<()> {
+        let Some(confirm) = self.pending_session_delete.take() else {
+            return Ok(());
+        };
+        let active_was_deleted = confirm.ids.iter().any(|id| id == &self.session.id);
+
+        if let Ok(db) = Database::open_default() {
+            for id in &confirm.ids {
+                let _ = SessionStore::delete(id);
+                let _ = db.delete_session(id);
+                self.batch_selected_session_ids.remove(id);
+            }
+        } else {
+            for id in &confirm.ids {
+                let _ = SessionStore::delete(id);
+                self.batch_selected_session_ids.remove(id);
+            }
+        }
+
+        if active_was_deleted {
+            let new_sess = SessionStore::create(None, self.active_provider.clone(), self.active_model.clone())?;
+            if let Ok(db) = Database::open_default() {
+                let _ = db.insert_session(&DbSession {
+                    id: new_sess.id.clone(),
+                    name: new_sess.name.clone(),
+                    created_at: new_sess.created_at.to_rfc3339(),
+                    updated_at: new_sess.updated_at.to_rfc3339(),
+                    provider: new_sess.provider.clone(),
+                    model: new_sess.model.clone(),
+                    total_tokens: 0,
+                });
+            }
+            self.session = new_sess;
+            self.messages.clear();
+            self.grounded_docs.clear();
+            self.clear_prompt_queue();
+            self.pending_media.clear();
+            self.session_media.clear();
+            self.session_usage = TokenUsage::default();
+        }
+
+        self.refresh_sessions();
+        let remaining_len = self.get_filtered_sessions().len();
+        if remaining_len == 0 {
+            self.selected_session_index = 0;
+            self.session_scroll_offset = 0;
+        } else if self.selected_session_index >= remaining_len {
+            self.selected_session_index = remaining_len - 1;
+            self.session_scroll_offset = self.session_scroll_offset.min(self.selected_session_index);
+        }
+        Ok(())
+    }
+
+    pub fn cancel_delete_sessions(&mut self) {
+        self.pending_session_delete = None;
+    }
+
+    pub fn set_clipboard_notice(&mut self, msg: impl Into<String>) {
+        self.clipboard_notice = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+        self.selection_cursor = None;
+        self.is_dragging_selection = false;
+    }
+
+    pub fn extract_selected_chat_text(&self) -> String {
+        let (Some(a), Some(b)) = (self.selection_anchor, self.selection_cursor) else {
+            return String::new();
+        };
+        if self.rendered_visual_lines.is_empty() {
+            return String::new();
+        }
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        let max_row = self.rendered_visual_lines.len().saturating_sub(1);
+        let r0 = start.0.min(max_row);
+        let r1 = end.0.min(max_row);
+        let mut out_lines = Vec::new();
+        for r in r0..=r1 {
+            let line_chars: Vec<char> = self.rendered_visual_lines[r].chars().collect();
+            let c_from = if r == r0 { start.1.min(line_chars.len()) } else { 0 };
+            let c_to = if r == r1 {
+                (end.1 + 1).min(line_chars.len())
+            } else {
+                line_chars.len()
+            };
+            if c_from <= c_to {
+                let slice: String = line_chars[c_from..c_to].iter().collect();
+                out_lines.push(slice.trim_end().to_string());
+            }
+        }
+        out_lines.join("\n").trim().to_string()
+    }
+
+    pub fn copy_last_assistant_reply(&mut self) {
+        if let Some(text) = last_assistant_message_text(&self.messages) {
+            if copy_to_clipboard(&text).is_ok() {
+                let n = text.chars().count();
+                self.set_clipboard_notice(format!("✔ Jawaban terakhir disalin ({} karakter)", n));
+            } else {
+                self.set_clipboard_notice("✖ Gagal menyalin ke clipboard OS");
+            }
+        } else {
+            self.set_clipboard_notice("Belum ada jawaban Lontar untuk disalin.");
+        }
+    }
+
+    pub fn copy_all_conversation(&mut self) {
+        let formatted = format_all_messages_for_copy(&self.messages);
+        if formatted.is_empty() {
+            self.set_clipboard_notice("Belum ada percakapan untuk disalin.");
+            return;
+        }
+        if copy_to_clipboard(&formatted).is_ok() {
+            let n = formatted.chars().count();
+            self.set_clipboard_notice(format!("✔ Seluruh percakapan disalin ({} karakter)", n));
+        } else {
+            self.set_clipboard_notice("✖ Gagal menyalin ke clipboard OS");
+        }
+    }
+
+    pub fn cwd_name() -> String {
+        std::env::current_dir()
+            .map(|p| p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string_lossy().to_string()))
+            .unwrap_or_else(|_| "workspace".to_string())
+    }
+
+    pub fn git_branch() -> Option<String> {
+        if let Ok(head) = fs::read_to_string(".git/HEAD") {
+            let trimmed = head.trim();
+            if trimmed.starts_with("ref: refs/heads/") {
+                return Some(trimmed.trim_start_matches("ref: refs/heads/").to_string());
+            } else if !trimmed.is_empty() {
+                return Some("detached".to_string());
+            }
+        }
+        None
+    }
+
+
+    pub fn get_filtered_sessions(&self) -> Vec<&SessionHeader> {
+        let q = self.session_search.to_lowercase();
+        if q.is_empty() {
+            self.sessions_list.iter().collect()
+        } else {
+            self.sessions_list
+                .iter()
+                .filter(|s| {
+                    s.name.to_lowercase().contains(&q)
+                        || s.id.to_lowercase().contains(&q)
+                        || s.provider.to_lowercase().contains(&q)
+                        || s.model.to_lowercase().contains(&q)
+                })
+                .collect()
+        }
+    }
+
+    pub fn current_placeholder(&self) -> &'static str {
+        let idx = (self.start_time.elapsed().as_secs() / 4) as usize % PLACEHOLDERS.len();
+        PLACEHOLDERS[idx]
+    }
+
+    pub fn current_tip(&self) -> &'static str {
+        let idx = (self.start_time.elapsed().as_secs() / 5) as usize % TIPS.len();
+        TIPS[idx]
+    }
+
+
+    pub(crate) fn close_all_modals(&mut self) {
+        self.show_commands_modal = false;
+        self.show_models_modal = false;
+        self.show_sessions_modal = false;
+        self.show_sources_modal = false;
+        self.show_connect_modal = false;
+        self.show_permissions_modal = false;
+        self.show_usage_modal = false;
+        self.show_skills_modal = false;
+        self.show_media_modal = false;
+        self.pending_session_delete = None;
+        self.pending_model_delete = None;
+    }
+
+    pub fn clear_prompt_queue(&mut self) -> usize {
+        let dropped = self.prompt_queue.len();
+        self.prompt_queue.clear();
+        self.queued_media.clear();
+        dropped
+    }
+
+    pub fn attach_media_paths(&mut self, paths: &[String]) -> Vec<String> {
+        let mut errors = Vec::new();
+        for p in paths {
+            if let Err(e) = self.attach_media_path(Path::new(p)) {
+                errors.push(format!("Gagal melampirkan '{}': {}", p, e));
+            }
+        }
+        errors
+    }
+
+    pub fn attach_media_path(&mut self, path: &Path) -> Result<MediaAttachment> {
+        let meta = MediaEngine::probe(path)?;
+        let path_str = path.to_string_lossy().to_string();
+        let att = MediaAttachment {
+            path: path_str.clone(),
+            mime_type: meta.mime_type.clone(),
+            kind: meta.kind,
+            metadata: Some(meta.clone()),
+            caption: None,
+        };
+        if !self.pending_media.iter().any(|m| m.path == path_str) {
+            self.pending_media.push(att.clone());
+        }
+        if let Ok(db) = Database::open_default() {
+            let _ = db.insert_media_asset(&DbMediaAsset {
+                id: Uuid::new_v4().to_string(),
+                session_id: self.session.id.clone(),
+                file_path: path_str,
+                media_kind: meta.kind.as_str().to_string(),
+                mime_type: meta.mime_type,
+                file_size: meta.size_bytes as i64,
+                duration_secs: meta.duration_secs,
+                width: meta.width.map(|w| w as i64),
+                height: meta.height.map(|h| h as i64),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            });
+            self.refresh_media();
+        }
+        Ok(att)
+    }
+
+    pub fn media_inspector_items(&self) -> Vec<(String, String, bool)> {
+        let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for m in &self.pending_media {
+            if seen.insert(m.path.clone()) {
+                let label = m
+                    .metadata
+                    .as_ref()
+                    .map(|md| md.summary_line())
+                    .unwrap_or_else(|| format!("{} {}", m.kind.icon(), m.path));
+                items.push((m.path.clone(), label, true));
+            }
+        }
+        for a in &self.session_media {
+            if seen.insert(a.file_path.clone()) {
+                let name = Path::new(&a.file_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| a.file_path.clone());
+                items.push((a.file_path.clone(), format!("[{}] {}", a.media_kind, name), false));
+            }
+        }
+        items
+    }
+
+    pub fn open_media_modal(&mut self) {
+        self.close_all_modals();
+        self.refresh_media();
+        self.show_media_modal = true;
+        let items = self.media_inspector_items();
+        if self.selected_media_index >= items.len() {
+            self.selected_media_index = 0;
+        }
+        self.refresh_media_preview();
+    }
+
+    pub fn refresh_media_preview(&mut self) {
+        let items = self.media_inspector_items();
+        let Some((path_str, _, _)) = items.get(self.selected_media_index) else {
+            self.media_preview_path = None;
+            self.media_preview_meta = None;
+            self.media_preview_lines.clear();
+            return;
+        };
+        let path = Path::new(path_str);
+        self.media_preview_path = Some(path_str.clone());
+        self.media_preview_meta = MediaEngine::probe(path).ok();
+        self.media_preview_lines = MediaEngine::render_halfblock_preview(path, 44, 14).unwrap_or_default();
+    }
+
+    pub fn toggle_selected_media_attachment(&mut self) {
+        let items = self.media_inspector_items();
+        let Some((path_str, _, is_pending)) = items.get(self.selected_media_index).cloned() else {
+            return;
+        };
+        if is_pending {
+            self.pending_media.retain(|m| m.path != path_str);
+            self.set_clipboard_notice("Lampiran media dilepas dari prompt");
+        } else if self.attach_media_path(Path::new(&path_str)).is_ok() {
+            self.set_clipboard_notice("✔ Media dilampirkan ke prompt");
+        }
+    }
+
+    pub fn remove_selected_media(&mut self) {
+        let items = self.media_inspector_items();
+        let Some((path_str, _, _)) = items.get(self.selected_media_index).cloned() else {
+            return;
+        };
+        self.pending_media.retain(|m| m.path != path_str);
+        if let Ok(db) = Database::open_default() {
+            let matching_ids: Vec<String> = self
+                .session_media
+                .iter()
+                .filter(|a| a.file_path == path_str)
+                .map(|a| a.id.clone())
+                .collect();
+            for id in matching_ids {
+                let _ = db.delete_media_asset(&id);
+            }
+            self.refresh_media();
+        }
+        let len = self.media_inspector_items().len();
+        if self.selected_media_index >= len && len > 0 {
+            self.selected_media_index = len - 1;
+        }
+        self.refresh_media_preview();
+    }
+
+    pub fn open_selected_media_in_os(&self) -> Result<()> {
+        let Some(ref path_str) = self.media_preview_path else {
+            anyhow::bail!("Tidak ada media terpilih");
+        };
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("open").arg(path_str).spawn()?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Command::new("cmd").args(["/C", "start", "", path_str]).spawn()?;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Command::new("xdg-open").arg(path_str).spawn()?;
+        }
+        Ok(())
+    }
+
+    pub fn open_skills_modal(&mut self) {
+        self.close_all_modals();
+        self.skills_list = skills::load_all_skills();
+        self.show_skills_modal = true;
+        self.selected_skill_index = 0;
+        self.skills_scroll_offset = 0;
+    }
+
+    pub fn toggle_selected_skill_mode(&mut self) -> Option<(String, SkillActivation)> {
+        let sk = self.skills_list.get(self.selected_skill_index)?;
+        let next_mode = self.agent.config.get_skill_mode(&sk.name).toggle();
+        let _ = self.agent.config.set_skill_mode_and_save(&sk.name, next_mode);
+        Some((sk.name.clone(), next_mode))
+    }
+
+    pub fn remove_selected_skill(&mut self) -> Result<String> {
+        let sk = self
+            .skills_list
+            .get(self.selected_skill_index)
+            .ok_or_else(|| anyhow::anyhow!("Tidak ada skill yang dipilih."))?
+            .clone();
+        let _ = skills::remove_installed_skill(&sk.name, &mut self.agent.config)?;
+        self.skills_list = skills::load_all_skills();
+        if self.selected_skill_index >= self.skills_list.len() && !self.skills_list.is_empty() {
+            self.selected_skill_index = self.skills_list.len() - 1;
+        }
+        Ok(sk.name)
+    }
+
+    pub fn open_permissions_modal(&mut self) {
+        self.close_all_modals();
+        self.show_permissions_modal = true;
+        let current = self.agent.effective_permission();
+        self.selected_permission_index = PermissionMode::all()
+            .iter()
+            .position(|m| *m == current)
+            .unwrap_or(1);
+    }
+
+    pub fn open_usage_modal(&mut self) {
+        self.close_all_modals();
+        self.show_usage_modal = true;
+        self.usage_scroll_offset = 0;
+    }
+
+    /// Detect an active `@query` mention ending at the cursor and return `(at_byte_idx, matching_files)`.
+    pub fn get_matching_at_files(&self) -> (usize, Vec<String>) {
+        let up_to_cursor: String = self.input.chars().take(self.cursor_position).collect();
+        let Some(at_pos) = up_to_cursor.rfind('@') else {
+            return (0, Vec::new());
+        };
+        if at_pos > 0 {
+            let prev = up_to_cursor[..at_pos].chars().next_back().unwrap_or(' ');
+            if prev.is_alphanumeric() || prev == '_' {
+                return (0, Vec::new());
+            }
+        }
+        let query = &up_to_cursor[at_pos + 1..];
+        if query.contains(char::is_whitespace) && !query.starts_with('"') {
+            return (0, Vec::new());
+        }
+        let clean_q = query.trim_start_matches('"').to_lowercase();
+        let mut files = Vec::new();
+        crate::tools::find_files::collect_workspace_files(Path::new("."), &clean_q, 8, &mut files);
+        (at_pos, files)
+    }
+
+    pub fn complete_at_file(&mut self, chosen_path: &str) -> bool {
+        let (at_byte_idx, matches) = self.get_matching_at_files();
+        if matches.is_empty() {
+            return false;
+        }
+        let before_at = self.input[..at_byte_idx].to_string();
+        let cursor_byte: usize = self
+            .input
+            .char_indices()
+            .nth(self.cursor_position)
+            .map(|(idx, _)| idx)
+            .unwrap_or(self.input.len());
+        let after_cursor = self.input[cursor_byte..].to_string();
+
+        let formatted_ref = if chosen_path.contains(char::is_whitespace) {
+            format!("@\"{}\" ", chosen_path)
+        } else {
+            format!("@{} ", chosen_path)
+        };
+        let new_cursor_chars = before_at.chars().count() + formatted_ref.chars().count();
+        self.input = format!("{}{}{}", before_at, formatted_ref, after_cursor);
+        self.cursor_position = new_cursor_chars;
+        self.at_selected_index = 0;
+        true
+    }
+}
+

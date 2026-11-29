@@ -247,3 +247,270 @@ fn test_fetch_models_sync_adds_detected_and_removes_missing() {
     assert!(!same_prov_models.contains(&"llama-3.1-8b-instant".to_string()));
     assert!(same_prov_models.contains(&"qwen/qwen3.8-27b".to_string()));
 }
+
+#[test]
+fn test_tui_prompt_queue_at_picker_and_modals() {
+    use lontar::tui::QueuedPrompt;
+
+    let session = make_in_memory_session("groq", "llama-3.3-70b-versatile");
+    let config = Config::default();
+    let mut app = TuiApp::new(session, config, false).unwrap();
+
+    // Queue FIFO ordering
+    app.prompt_queue.push_back(QueuedPrompt {
+        prompt: "Task pertama".to_string(),
+        mode: "build".to_string(),
+        artifact_path: None,
+        display_text: "Task pertama".to_string(),
+    });
+    app.prompt_queue.push_back(QueuedPrompt {
+        prompt: "Task kedua".to_string(),
+        mode: "plan".to_string(),
+        artifact_path: None,
+        display_text: "Task kedua".to_string(),
+    });
+    assert_eq!(app.prompt_queue.len(), 2);
+    assert_eq!(app.prompt_queue.pop_front().unwrap().prompt, "Task pertama");
+    assert_eq!(app.prompt_queue.pop_front().unwrap().prompt, "Task kedua");
+
+    // Modals open & close cleanly
+    app.open_permissions_modal();
+    assert!(app.show_permissions_modal);
+    assert!(!app.show_usage_modal);
+
+    app.open_usage_modal();
+    assert!(app.show_usage_modal);
+    assert!(!app.show_permissions_modal);
+
+    // `@` picker autocomplete in current repo root
+    app.input = "Analisa @Car".to_string();
+    app.cursor_position = app.input.len();
+    let (_start, matches) = app.get_matching_at_files();
+    // Only assert autocomplete mechanics cleanly without assuming specific CWD contents
+    if let Some(first) = matches.first().cloned() {
+        assert!(app.complete_at_file(&first));
+        assert!(app.input.contains('@'));
+    }
+}
+
+#[test]
+fn test_tui_session_batch_select_and_delete_confirmation() {
+    use lontar::session::SessionHeader;
+
+    let session = make_in_memory_session("groq", "llama-3.3-70b-versatile");
+    let config = Config::default();
+    let mut app = TuiApp::new(session, config, false).unwrap();
+
+    // Populate in-memory session headers (isolated from disk ~/.config/lontar)
+    let now = Utc::now();
+    app.sessions_list = vec![
+        SessionHeader {
+            id: "sess-1".to_string(),
+            name: "Buat App Keuangan".to_string(),
+            provider: "groq".to_string(),
+            model: "llama-3.3-70b".to_string(),
+            message_count: 4,
+            updated_at: now,
+        },
+        SessionHeader {
+            id: "sess-2".to_string(),
+            name: "".to_string(),
+            provider: "groq".to_string(),
+            model: "llama-3.3-70b".to_string(),
+            message_count: 0,
+            updated_at: now,
+        },
+        SessionHeader {
+            id: "sess-3".to_string(),
+            name: "Riset CRootJS".to_string(),
+            provider: "openrouter".to_string(),
+            model: "mistral-nemo".to_string(),
+            message_count: 2,
+            updated_at: now,
+        },
+    ];
+    app.show_sessions_modal = true;
+    app.selected_session_index = 0;
+
+    // 1. Single delete confirmation when no batch checkbox is selected
+    app.request_delete_sessions_confirmation();
+    let single_confirm = app.pending_session_delete.as_ref().expect("Expected single delete confirm");
+    assert!(!single_confirm.is_batch);
+    assert_eq!(single_confirm.ids, vec!["sess-1".to_string()]);
+    assert_eq!(single_confirm.names, vec!["Buat App Keuangan".to_string()]);
+    app.cancel_delete_sessions();
+    assert!(app.pending_session_delete.is_none());
+
+    // 2. Batch toggle & batch delete confirmation
+    app.toggle_batch_select_session("sess-1");
+    app.toggle_batch_select_session("sess-3");
+    assert_eq!(app.batch_selected_session_ids.len(), 2);
+
+    app.request_delete_sessions_confirmation();
+    let batch_confirm = app.pending_session_delete.as_ref().expect("Expected batch delete confirm");
+    assert!(batch_confirm.is_batch);
+    assert_eq!(batch_confirm.ids.len(), 2);
+    assert!(batch_confirm.ids.contains(&"sess-1".to_string()));
+    assert!(batch_confirm.ids.contains(&"sess-3".to_string()));
+    app.cancel_delete_sessions();
+    assert!(app.pending_session_delete.is_none());
+
+    // 3. Select all & deselect all visible
+    app.batch_selected_session_ids.clear();
+    app.toggle_batch_select_all_visible();
+    assert_eq!(app.batch_selected_session_ids.len(), 3);
+    app.toggle_batch_select_all_visible();
+    assert!(app.batch_selected_session_ids.is_empty());
+}
+
+#[test]
+fn test_tui_drag_selection_text_extraction() {
+    let session = make_in_memory_session("groq", "llama-3.3-70b-versatile");
+    let config = Config::default();
+    let mut app = TuiApp::new(session, config, false).unwrap();
+
+    app.rendered_visual_lines = vec![
+        "   Halo dunia pemrograman Rust".to_string(),
+        "   Baris kedua teks jawaban".to_string(),
+        "   Baris ketiga selesai".to_string(),
+    ];
+    app.selection_anchor = Some((0, 8));
+    app.selection_cursor = Some((1, 14));
+
+    let extracted = app.extract_selected_chat_text();
+    assert_eq!(extracted, "dunia pemrograman Rust\n   Baris kedua");
+
+    // Reverse drag direction (bottom-up) works identically
+    app.selection_anchor = Some((1, 14));
+    app.selection_cursor = Some((0, 8));
+    assert_eq!(app.extract_selected_chat_text(), "dunia pemrograman Rust\n   Baris kedua");
+}
+
+#[test]
+fn test_tui_media_attach_and_inspector_preview() {
+    use image::{ImageBuffer, Rgba};
+    use tempfile::tempdir;
+
+    let session = make_in_memory_session("gemini", "gemini-3.5-flash");
+    let config = Config::default();
+    let mut app = TuiApp::new(session, config, false).unwrap();
+
+    // Slash command matching includes /media commands
+    app.input = "/media".to_string();
+    let media_cmds = app.get_matching_slash_commands();
+    let names: Vec<&str> = media_cmds.iter().map(|c| c.name).collect();
+    assert!(names.contains(&"/media attach"));
+    assert!(names.contains(&"/media preview"));
+    assert!(names.contains(&"/media generate"));
+
+    // Attach PNG and open Media Inspector modal
+    let dir = tempdir().unwrap();
+    let img_path = dir.path().join("preview_card.png");
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(16, 16, |_, _| Rgba([40, 180, 240, 255]));
+    img.save(&img_path).unwrap();
+
+    let att = app.attach_media_path(&img_path).unwrap();
+    assert_eq!(att.mime_type, "image/png");
+    assert_eq!(app.pending_media.len(), 1);
+
+    app.open_media_modal();
+    assert!(app.show_media_modal);
+    assert!(app.media_preview_meta.is_some());
+    assert!(app.media_preview_lines.iter().any(|l| l.spans.iter().any(|s| s.content.contains('▀'))));
+
+    // Queued media stays in sync when clearing queues and forcing prompts
+    use lontar::tui::QueuedPrompt;
+    app.pending_media.push(att.clone());
+    app.queued_media.push_back(std::mem::take(&mut app.pending_media));
+    app.prompt_queue.push_back(QueuedPrompt {
+        prompt: "queued".to_string(),
+        mode: "build".to_string(),
+        artifact_path: None,
+        display_text: "queued".to_string(),
+    });
+    assert_eq!(app.queued_media.len(), 1);
+    app.clear_prompt_queue();
+    assert!(app.prompt_queue.is_empty());
+    assert!(app.queued_media.is_empty());
+
+    // Batch `--media` helper attaches valid media and reports invalid paths without panicking
+    let missing_path = dir.path().join("missing.png");
+    let errs = app.attach_media_paths(&[
+        img_path.to_string_lossy().to_string(),
+        missing_path.to_string_lossy().to_string(),
+    ]);
+    assert_eq!(app.pending_media.len(), 1);
+    assert_eq!(errs.len(), 1);
+}
+
+#[test]
+fn test_recent_models_stay_above_all_groups_and_delete_model_and_connection() {
+    let mut cfg = Config::default();
+    cfg.groq_api_key = Some("gsk-test".to_string());
+    cfg.set_custom_provider_in_memory(
+        "huggingface",
+        "https://router.huggingface.co/v1",
+        Some("hf_test_secret"),
+        "meta-llama/Llama-3.1-8B-Instruct",
+    );
+
+    let session = make_in_memory_session("groq", "llama-3.3-70b-versatile");
+    let mut app = TuiApp::new(session, cfg, false).unwrap();
+
+    // Sync live models for groq (this previously pushed "GROQ (Synced Live)" BEFORE "Recent")
+    let _ = app.apply_fetched_models_with_save(
+        "groq",
+        &[
+            "openai/gpt-oss-120b".to_string(),
+            "qwen/qwen3.8-27b".to_string(),
+        ],
+        false,
+    );
+
+    // Switch active model to Hugging Face model (without touching user disk config)
+    app.agent
+        .config
+        .activate_provider_in_memory("huggingface", Some("meta-llama/Llama-3.1-8B-Instruct"));
+    app.active_provider = "huggingface".to_string();
+    app.active_model = "meta-llama/Llama-3.1-8B-Instruct".to_string();
+    app.agent.update_provider("huggingface", Some("meta-llama/Llama-3.1-8B-Instruct"));
+
+    let models = app.get_filtered_models();
+    assert!(!models.is_empty());
+    // Newly used model MUST appear at index 0 inside "Recent", ABOVE "Synced Live" & other groups
+    assert_eq!(models[0].group, "Recent");
+    assert_eq!(models[0].provider_id, "huggingface");
+    assert_eq!(models[0].model_id, "meta-llama/Llama-3.1-8B-Instruct");
+    assert_eq!(models[0].tag, "● Active");
+
+    let last_recent_idx = models.iter().rposition(|m| m.group == "Recent").unwrap();
+    let first_non_recent_idx = models.iter().position(|m| m.group != "Recent").unwrap();
+    assert!(
+        last_recent_idx < first_non_recent_idx,
+        "Every Recent item must appear strictly above non-Recent groups"
+    );
+
+    // Delete single AI model from groq synced list while keeping groq API key intact
+    let msg = app
+        .remove_ai_model_with_save("groq", "qwen/qwen3.8-27b", false)
+        .unwrap();
+    assert!(msg.contains("qwen/qwen3.8-27b"));
+    assert!(app.agent.config.has_configured_provider("groq"));
+    assert!(!app
+        .get_filtered_models()
+        .iter()
+        .any(|m| m.provider_id == "groq" && m.model_id == "qwen/qwen3.8-27b"));
+
+    // Disconnect huggingface API connection completely
+    let dc_msg = app
+        .disconnect_provider_connection_with_save("huggingface", false)
+        .unwrap();
+    assert!(dc_msg.contains("huggingface"));
+    assert!(!app.agent.config.has_configured_provider("huggingface"));
+    assert!(!app
+        .get_filtered_models()
+        .iter()
+        .any(|m| m.provider_id == "huggingface"));
+    // Active provider must fallback cleanly away from deleted huggingface
+    assert_ne!(app.active_provider, "huggingface");
+}

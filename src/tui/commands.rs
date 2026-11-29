@@ -1,0 +1,246 @@
+use super::state::TuiApp;
+
+pub struct PaletteItem {
+    pub group: &'static str,
+    pub name: &'static str,
+    pub shortcut: &'static str,
+    pub action: &'static str,
+}
+
+pub const PALETTE_ITEMS: &[PaletteItem] = &[
+    PaletteItem { group: "Suggested", name: "New session", shortcut: "ctrl+n", action: "new_session" },
+    PaletteItem { group: "Suggested", name: "Switch model", shortcut: "ctrl+x m", action: "model_ui" },
+    PaletteItem { group: "Suggested", name: "Switch session", shortcut: "ctrl+x l", action: "session_ui" },
+    PaletteItem { group: "Suggested", name: "Local Permissions", shortcut: "ctrl+o", action: "permissions_ui" },
+    PaletteItem { group: "Suggested", name: "Endpoints & Token Usage", shortcut: "ctrl+u", action: "usage_ui" },
+    PaletteItem { group: "Suggested", name: "Switch mode (Build/Plan/Study)", shortcut: "tab", action: "mode" },
+    PaletteItem { group: "AI Providers", name: "Tutorial: Cara dapat API Key Gratis", shortcut: "/guide", action: "guide" },
+    PaletteItem { group: "AI Providers", name: "Tambah Custom Provider API", shortcut: "/custom", action: "custom_provider" },
+    PaletteItem { group: "AI Providers", name: "Auto-detect Model dari API", shortcut: "/models fetch", action: "fetch_models" },
+    PaletteItem { group: "Skills & Web", name: "Kelola Skills (Auto/Manual & Install)", shortcut: "/skills", action: "skills_list" },
+    PaletteItem { group: "NotebookLM", name: "Ingest document", shortcut: "/context add", action: "context_add" },
+    PaletteItem { group: "NotebookLM", name: "Inspect sources & tasks", shortcut: "ctrl+t", action: "sources" },
+    PaletteItem { group: "Media & Video", name: "Media Inspector & Preview", shortcut: "ctrl+g", action: "media_ui" },
+    PaletteItem { group: "Media & Video", name: "Attach image/audio/video", shortcut: "/media attach", action: "media_attach" },
+    PaletteItem { group: "NotebookLM", name: "Generate Study Guide", shortcut: "/study-guide", action: "study_guide" },
+    PaletteItem { group: "NotebookLM", name: "Generate PRD", shortcut: "/prd", action: "prd" },
+    PaletteItem { group: "NotebookLM", name: "Generate Tasklist", shortcut: "/tasklist", action: "tasklist" },
+    PaletteItem { group: "System", name: "Git diff status", shortcut: "/diff", action: "diff" },
+    PaletteItem { group: "System", name: "Clear conversation", shortcut: "ctrl+l", action: "clear" },
+    PaletteItem { group: "System", name: "Exit Lontar", shortcut: "ctrl+c", action: "exit" },
+];
+
+#[derive(Clone, Debug)]
+pub struct SlashCommandDef {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub example: &'static str,
+}
+
+pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
+    SlashCommandDef {
+        name: "/permissions",
+        description: "Atur izin eksekusi lokal (Request Review / Default / Auto / Turbo)",
+        example: "/permissions [mode]",
+    },
+    SlashCommandDef {
+        name: "/usage",
+        description: "Lihat endpoint aktif, status model tersedia/habis & token usage",
+        example: "/usage",
+    },
+    SlashCommandDef {
+        name: "/skill",
+        description: "Install (/skill install <url>), atur mode Auto/Manual, atau jalankan skill",
+        example: "/skill [install|mode|list|<nama>]",
+    },
+    SlashCommandDef {
+        name: "/skills",
+        description: "Buka panel interaktif kelola Skill (toggle Auto/Manual & hapus)",
+        example: "/skills",
+    },
+    SlashCommandDef {
+        name: "/context add",
+        description: "Ingest file dokumen (PDF/MD/code) ke context NotebookLM",
+        example: "/context add <path_file> [pertanyaan]",
+    },
+    SlashCommandDef {
+        name: "/context list",
+        description: "Lihat daftar dokumen yang aktif di sesi ini",
+        example: "/context list",
+    },
+    SlashCommandDef {
+        name: "/media attach",
+        description: "Lampirkan gambar, audio, atau video ke prompt aktif",
+        example: "/media attach <path_file>",
+    },
+    SlashCommandDef {
+        name: "/media preview",
+        description: "Buka Media Inspector & preview thumbnail half-block (Ctrl+G)",
+        example: "/media preview [path]",
+    },
+    SlashCommandDef {
+        name: "/media list",
+        description: "Lihat daftar lampiran media & aset sesi aktif",
+        example: "/media list",
+    },
+    SlashCommandDef {
+        name: "/media clear",
+        description: "Bersihkan seluruh lampiran media yang tertunda di prompt",
+        example: "/media clear",
+    },
+    SlashCommandDef {
+        name: "/media frames",
+        description: "Ekstrak keyframe PNG dari file video via ffmpeg",
+        example: "/media frames <video.mp4> [jumlah]",
+    },
+    SlashCommandDef {
+        name: "/media audio",
+        description: "Ekstrak track audio (MP3) dari file video via ffmpeg",
+        example: "/media audio <video.mp4>",
+    },
+    SlashCommandDef {
+        name: "/media generate",
+        description: "Generate gambar (Imagen/DALL-E), video (Veo), atau audio TTS",
+        example: "/media generate <image|video|audio> <prompt>",
+    },
+    SlashCommandDef {
+        name: "/model",
+        description: "Ganti model atau provider aktif (e.g. /model deepseek-flash)",
+        example: "/model <nama_model/provider>",
+    },
+    SlashCommandDef {
+        name: "/model remove",
+        description: "Hapus model AI tertentu dari daftar / recent",
+        example: "/model remove <provider> <model>",
+    },
+    SlashCommandDef {
+        name: "/models fetch",
+        description: "Sinkronkan daftar model aktif (tambah baru & hapus usang) dari API",
+        example: "/models fetch [provider]",
+    },
+    SlashCommandDef {
+        name: "/custom",
+        description: "Sambungkan provider preset/custom (huggingface, bytez, deepseek, dll)",
+        example: "/custom huggingface <api_key>  |  /guide url",
+    },
+    SlashCommandDef {
+        name: "/disconnect",
+        description: "Hapus koneksi API & kredensial provider (built-in / custom)",
+        example: "/disconnect <provider>",
+    },
+    SlashCommandDef {
+        name: "/guide",
+        description: "Tutorial dan panduan dapat API key gratis",
+        example: "/guide [provider]",
+    },
+    SlashCommandDef {
+        name: "/copy",
+        description: "Salin jawaban terakhir atau ketik `/copy all` untuk salin semua",
+        example: "/copy [all]",
+    },
+    SlashCommandDef {
+        name: "/study-guide",
+        description: "Generate Study Guide terstruktur dari dokumen grounded",
+        example: "/study-guide [topik]",
+    },
+    SlashCommandDef {
+        name: "/prd",
+        description: "Generate Product Requirement Document (PRD.md)",
+        example: "/prd [fitur]",
+    },
+    SlashCommandDef {
+        name: "/tasklist",
+        description: "Generate checklist roadmap tugas (TASKLIST.md)",
+        example: "/tasklist [roadmap]",
+    },
+    SlashCommandDef {
+        name: "/diff",
+        description: "Tampilkan Git diff visual perubahan kode",
+        example: "/diff",
+    },
+    SlashCommandDef {
+        name: "/session",
+        description: "Kelola & beralih sesi percakapan",
+        example: "/session",
+    },
+    SlashCommandDef {
+        name: "/config set",
+        description: "Ubah pengaturan konfigurasi Lontar",
+        example: "/config set <key> <val>",
+    },
+    SlashCommandDef {
+        name: "/clear",
+        description: "Bersihkan layar percakapan saat ini",
+        example: "/clear",
+    },
+    SlashCommandDef {
+        name: "/help",
+        description: "Bantuan dan daftar shortcut perintah",
+        example: "/help",
+    },
+    SlashCommandDef {
+        name: "/exit",
+        description: "Keluar dari Lontar CLI",
+        example: "/exit",
+    },
+];
+
+
+impl TuiApp {
+    pub fn get_filtered_palette(&self) -> Vec<&'static PaletteItem> {
+        let q = self.command_search.to_lowercase();
+        if q.is_empty() {
+            PALETTE_ITEMS.iter().collect()
+        } else {
+            PALETTE_ITEMS
+                .iter()
+                .filter(|item| {
+                    item.name.to_lowercase().contains(&q)
+                        || item.shortcut.to_lowercase().contains(&q)
+                        || item.group.to_lowercase().contains(&q)
+                })
+                .collect()
+        }
+    }
+
+    pub fn get_matching_slash_commands(&self) -> Vec<&'static SlashCommandDef> {
+        let input_trimmed = self.input.trim_start();
+        if !input_trimmed.starts_with('/') {
+            return Vec::new();
+        }
+
+        let query = input_trimmed.to_lowercase();
+        let query_tokens: Vec<&str> = query.split_whitespace().collect();
+
+        let matches: Vec<&'static SlashCommandDef> = SLASH_COMMANDS
+            .iter()
+            .filter(|cmd| {
+                let cmd_lower = cmd.name.to_lowercase();
+                let cmd_tokens: Vec<&str> = cmd_lower.split_whitespace().collect();
+
+                // If user typed more tokens than the command itself, they are typing arguments
+                if query_tokens.len() > cmd_tokens.len() {
+                    return false;
+                }
+
+                if query == "/" {
+                    true
+                } else if cmd_lower.starts_with(&query) {
+                    true
+                } else if query_tokens.len() <= cmd_tokens.len() {
+                    query_tokens.iter().enumerate().all(|(i, qtok)| {
+                        if i == query_tokens.len() - 1 {
+                            cmd_tokens[i].starts_with(qtok)
+                        } else {
+                            cmd_tokens[i] == *qtok
+                        }
+                    })
+                } else {
+                    false
+                }
+            })
+            .collect();
+
+        matches
+    }
+}

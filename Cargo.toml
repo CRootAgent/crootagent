@@ -31,6 +31,7 @@ similar = "2.5"
 ratatui = "0.29"
 crossterm = { version = "0.28", features = ["event-stream"] }
 lopdf = "0.47.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 [dev-dependencies]
 tempfile = "3.10"

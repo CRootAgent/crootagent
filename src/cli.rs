@@ -32,6 +32,10 @@ pub struct Cli {
     #[arg(short = 'y', long, global = true)]
     pub yes: bool,
 
+    /// Attach media files (image, audio, video) to the prompt
+    #[arg(long = "media", value_name = "PATH", global = true)]
+    pub media: Vec<String>,
+
     /// One-shot prompt to execute without entering interactive mode
     #[arg(trailing_var_arg = true)]
     pub prompt: Vec<String>,
@@ -74,6 +78,12 @@ pub enum Commands {
 
     /// View guide and tutorials to obtain free API keys from AI providers
     Guide(GuideArgs),
+
+    /// Manage built-in and third-party skills (install from Git/local, toggle auto/manual mode, remove)
+    Skill(SkillArgs),
+
+    /// Inspect, preview, process, and generate media (image, audio, video)
+    Media(MediaArgs),
 }
 
 #[derive(Args, Debug)]
@@ -232,16 +242,16 @@ pub enum AuthCommands {
         /// Provider name (gemini, groq, openai, anthropic, deepseek, openrouter, etc.)
         provider: Option<String>,
     },
-    /// Register a custom OpenAI-compatible provider
+    /// Register a custom OpenAI-compatible provider (or preset like huggingface/bytez)
     Custom {
-        /// Custom provider name (e.g. cerebras, together, vllm)
+        /// Provider name or preset (e.g. huggingface, bytez, cerebras, together, vllm)
         name: String,
-        /// Base URL (e.g. https://api.cerebras.ai/v1)
-        base_url: String,
+        /// Base URL (optional if preset) or API key if using a preset
+        base_url: Option<String>,
         /// API Key
         #[arg(short = 'k', long)]
         api_key: Option<String>,
-        /// Model name (default: default)
+        /// Model name (defaults to preset model or 'default')
         #[arg(short = 'm', long)]
         model: Option<String>,
     },
@@ -252,10 +262,18 @@ pub enum AuthCommands {
     },
     /// List authenticated providers and credentials
     List,
-    /// Disconnect a provider and remove stored API key
+    /// Disconnect a provider and remove stored API key / custom endpoint
+    #[command(visible_alias = "remove", alias = "disconnect")]
     Logout {
-        /// Provider name to disconnect
+        /// Provider name to disconnect (built-in or custom)
         provider: String,
+    },
+    /// Remove an AI model entry from recent/synced list
+    RemoveModel {
+        /// Provider name (e.g. groq, gemini, huggingface)
+        provider: String,
+        /// Model ID to remove
+        model: String,
     },
 }
 
@@ -263,4 +281,116 @@ pub enum AuthCommands {
 pub struct GuideArgs {
     /// Specific provider to view guide for (gemini, groq, openrouter, nvidia, cerebras, etc.)
     pub provider: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SkillArgs {
+    #[command(subcommand)]
+    pub action: Option<SkillCommands>,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum SkillCommands {
+    /// List installed and built-in skills with their activation mode (auto/manual)
+    List,
+    /// Install third-party skill(s) from a Git repository URL or local directory path
+    Install {
+        /// Git repository URL or local path containing SKILL.md
+        source: String,
+        /// Set activation mode to Manual (only invoked via /skill <name> or /<name>)
+        #[arg(long)]
+        manual: bool,
+        /// Install only into current workspace (.lontar/skills/) instead of global config dir
+        #[arg(long)]
+        local: bool,
+    },
+    /// Change skill activation mode (auto or manual)
+    Mode {
+        /// Skill name
+        name: String,
+        /// Activation mode: 'auto' or 'manual'
+        mode: String,
+    },
+    /// Remove an installed third-party skill
+    Remove {
+        /// Installed skill name
+        name: String,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct MediaArgs {
+    #[command(subcommand)]
+    pub action: MediaCommands,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum MediaCommands {
+    /// Inspect media metadata (image, audio, video)
+    Inspect {
+        path: String,
+    },
+    /// Render ANSI half-block preview of an image or video frame in terminal
+    Preview {
+        path: String,
+        #[arg(long, default_value_t = 48)]
+        width: u16,
+        #[arg(long, default_value_t = 18)]
+        height: u16,
+    },
+    /// Extract evenly spaced keyframes from a video
+    ExtractFrames {
+        path: String,
+        #[arg(short, long, default_value_t = 4)]
+        count: usize,
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+    /// Extract audio track from a video
+    ExtractAudio {
+        path: String,
+        #[arg(short, long, default_value = "mp3")]
+        format: String,
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+    /// Trim a video clip
+    Trim {
+        path: String,
+        #[arg(long, default_value = "00:00:00")]
+        start: String,
+        #[arg(short, long, default_value = "10")]
+        duration: String,
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+    /// Convert or resize media using ffmpeg
+    Convert {
+        path: String,
+        output: String,
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        fps: Option<u32>,
+    },
+    /// Generate image (Imagen/DALL-E), video (Veo), or audio (TTS)
+    Generate {
+        /// Media kind: image, video, or audio
+        #[arg(short, long, default_value = "image")]
+        kind: String,
+        /// Prompt or narration text
+        prompt: String,
+        #[arg(short, long)]
+        output: Option<String>,
+        #[arg(short, long)]
+        provider: Option<String>,
+        #[arg(short, long)]
+        model: Option<String>,
+        #[arg(long)]
+        aspect_ratio: Option<String>,
+        #[arg(long)]
+        voice: Option<String>,
+    },
+    /// List media assets registered in the active session
+    List,
 }
