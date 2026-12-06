@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::agent::{Agent, ToolConfirmRequest};
 use crate::config::{Config, PermissionMode, SkillActivation};
 use crate::db::{Database, DbMediaAsset, DbSession};
+use crate::i18n::{self, UiLang};
 use crate::media::{MediaEngine, MediaMetadata};
 use crate::provider::{FailoverInfo, TokenUsage};
 use crate::router::{HealthRegistry, LlmRouter};
@@ -150,6 +151,8 @@ pub struct TuiApp {
     pub selected_skill_index: usize,
     pub skills_scroll_offset: usize,
     pub skills_list: Vec<skills::AgentSkill>,
+    pub show_language_modal: bool,
+    pub selected_language_index: usize,
 
     // Live `@` file picker index
     pub at_selected_index: usize,
@@ -169,6 +172,10 @@ pub struct TuiApp {
     pub armed_time: Option<Instant>,
     pub spinner_frame: usize,
     pub pending_confirm: Option<PendingConfirmState>,
+    pub progress_status: Option<String>,
+    pub progress_history: Vec<String>,
+    pub streaming_text: String,
+    pub streaming_reasoning: String,
 
     // Telemetry & Endpoint Health
     pub session_usage: TokenUsage,
@@ -374,6 +381,8 @@ impl TuiApp {
             selected_skill_index: 0,
             skills_scroll_offset: 0,
             skills_list: skills::load_all_skills(),
+            show_language_modal: false,
+            selected_language_index: config.effective_language().index(),
             at_selected_index: 0,
             show_connect_modal: false,
             connect_provider_id: String::new(),
@@ -387,6 +396,10 @@ impl TuiApp {
             armed_time: None,
             spinner_frame: 0,
             pending_confirm: None,
+            progress_status: None,
+            progress_history: Vec::new(),
+            streaming_text: String::new(),
+            streaming_reasoning: String::new(),
             session_usage: TokenUsage::default(),
             health,
             rendered_chat_area: Rect::default(),
@@ -555,6 +568,84 @@ impl TuiApp {
         Ok(format!(
             "✔ Model '{}' ({}) berhasil dihapus dari daftar.",
             trimmed, canonical
+        ))
+    }
+
+    pub fn export_keys_bundle(
+        &self,
+        pin: &str,
+        out_path: Option<&std::path::Path>,
+        use_persisted_config: bool,
+    ) -> Result<String> {
+        let cfg = if use_persisted_config {
+            Config::load_persisted()?
+        } else {
+            self.agent.config.clone()
+        };
+        let bundle = crate::sync::export_bundle_from_config(&cfg, pin, "cli")?;
+        if let Some(p) = out_path {
+            std::fs::write(p, &bundle)?;
+        }
+        Ok(bundle)
+    }
+
+    pub fn import_keys_bundle_with_save(
+        &mut self,
+        source_or_file: &str,
+        pin: &str,
+        replace: bool,
+        persist: bool,
+    ) -> Result<String> {
+        let summary = if persist {
+            let mut base = Config::load_persisted().unwrap_or_else(|_| Config::default_without_env());
+            let sum = crate::sync::import_bundle_source_to_config(
+                &mut base,
+                source_or_file,
+                pin,
+                replace,
+            )?;
+            base.save()?;
+            // Preserve live session view updated with persisted merged keys + runtime env if any
+            let _ = crate::sync::import_bundle_source_to_config(
+                &mut self.agent.config,
+                source_or_file,
+                pin,
+                replace,
+            );
+            sum
+        } else {
+            crate::sync::import_bundle_source_to_config(
+                &mut self.agent.config,
+                source_or_file,
+                pin,
+                replace,
+            )?
+        };
+
+        let next_prov = Config::canonical_provider_name(&summary.default_provider);
+        let next_mdl = self.agent.config.get_model(&next_prov);
+        self.active_provider = next_prov.clone();
+        self.active_model = next_mdl.clone();
+        self.agent.update_provider(&next_prov, Some(&next_mdl));
+        self.session.provider = next_prov.clone();
+        self.session.model = next_mdl.clone();
+        self.api_error = None;
+        if persist {
+            let _ = SessionStore::save(&self.session);
+        }
+
+        let len = self.get_filtered_models().len();
+        if len == 0 {
+            self.selected_model_index = 0;
+            self.model_scroll_offset = 0;
+        } else if self.selected_model_index >= len {
+            self.selected_model_index = len - 1;
+            self.model_scroll_offset = self.model_scroll_offset.min(self.selected_model_index);
+        }
+
+        Ok(format!(
+            "✔ Paket kunci Lontar dari '{}' berhasil diimpor ({} provider aktif, default: {} [{}]).",
+            summary.source, summary.imported_providers, next_mdl, next_prov
         ))
     }
 
@@ -1152,6 +1243,7 @@ impl TuiApp {
         self.show_usage_modal = false;
         self.show_skills_modal = false;
         self.show_media_modal = false;
+        self.show_language_modal = false;
         self.pending_session_delete = None;
         self.pending_model_delete = None;
     }
@@ -1348,6 +1440,52 @@ impl TuiApp {
             .iter()
             .position(|m| *m == current)
             .unwrap_or(1);
+    }
+
+    pub fn ui_lang(&self) -> UiLang {
+        self.agent.config.effective_language()
+    }
+
+    pub fn open_language_modal(&mut self) {
+        self.close_all_modals();
+        self.show_language_modal = true;
+        self.selected_language_index = self.ui_lang().index();
+    }
+
+    pub fn apply_language_selection(&mut self, lang: UiLang, persist: bool) {
+        if persist {
+            let _ = self.agent.config.set_value("language", lang.code());
+        } else {
+            let _ = self.agent.config.set_value_in_memory("language", lang.code());
+        }
+        self.selected_language_index = lang.index();
+        let active_prov = self.active_provider.clone();
+        let active_mdl = self.active_model.clone();
+        self.agent.update_provider(&active_prov, Some(&active_mdl));
+        if let Some(first) = self.session.messages.first_mut() {
+            if first.role == "system" {
+                let sys = self
+                    .agent
+                    .config
+                    .system_prompt
+                    .clone()
+                    .unwrap_or_else(|| Agent::system_prompt_for_config(&self.agent.config));
+                first.content = Some(sys);
+            }
+        }
+        if persist {
+            let _ = SessionStore::save(&self.session);
+        }
+        self.messages.push(ChatMessageItem {
+            sender: "System".to_string(),
+            text: i18n::fmt_language_saved(lang),
+            reasoning: None,
+            tokens: None,
+            mode_name: self.mode.name().to_string(),
+            mode_color: self.mode.color(),
+            model_info: format!("{} {}", self.active_model, self.active_provider),
+        });
+        self.scroll_to_bottom();
     }
 
     pub fn open_usage_modal(&mut self) {

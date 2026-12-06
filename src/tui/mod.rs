@@ -10,21 +10,21 @@ pub mod tasks;
 
 use ratatui::style::Color;
 
-pub(crate) const BG_CANVAS: Color = Color::Rgb(20, 17, 15);
-pub(crate) const BG_CARD: Color = Color::Rgb(30, 26, 22);
-pub(crate) const BG_MODAL: Color = Color::Rgb(24, 20, 17);
-pub(crate) const TEXT_PRIMARY: Color = Color::Rgb(245, 238, 219);
-pub(crate) const TEXT_MUTED: Color = Color::Rgb(190, 178, 162);
-pub(crate) const TEXT_DIM: Color = Color::Rgb(145, 134, 121);
-pub(crate) const TEXT_DARK: Color = Color::Rgb(106, 97, 87);
+pub(crate) const BG_CANVAS: Color = Color::Rgb(17, 18, 21);
+pub(crate) const BG_CARD: Color = Color::Rgb(24, 26, 31);
+pub(crate) const BG_MODAL: Color = Color::Rgb(20, 22, 26);
+pub(crate) const TEXT_PRIMARY: Color = Color::Rgb(245, 243, 238);
+pub(crate) const TEXT_MUTED: Color = Color::Rgb(201, 203, 209);
+pub(crate) const TEXT_DIM: Color = Color::Rgb(154, 160, 172);
+pub(crate) const TEXT_DARK: Color = Color::Rgb(106, 112, 126);
 pub(crate) const COLOR_BUILD: Color = Color::Rgb(56, 189, 248);
 pub(crate) const COLOR_PLAN: Color = Color::Rgb(251, 191, 36);
 pub(crate) const COLOR_STUDY: Color = Color::Rgb(74, 222, 128);
-pub(crate) const ACCENT_ORANGE: Color = Color::Rgb(245, 158, 11);
-pub(crate) const ACCENT_PURPLE: Color = Color::Rgb(226, 188, 118);
-pub(crate) const HIGHLIGHT_PEACH: Color = Color::Rgb(251, 191, 36);
-pub(crate) const BORDER_SUBTLE: Color = Color::Rgb(66, 57, 48);
-pub(crate) const BORDER_MODAL: Color = Color::Rgb(138, 112, 74);
+pub(crate) const ACCENT_ORANGE: Color = Color::Rgb(229, 199, 156);
+pub(crate) const ACCENT_PURPLE: Color = Color::Rgb(242, 145, 123);
+pub(crate) const HIGHLIGHT_PEACH: Color = Color::Rgb(249, 170, 151);
+pub(crate) const BORDER_SUBTLE: Color = Color::Rgb(44, 48, 57);
+pub(crate) const BORDER_MODAL: Color = Color::Rgb(77, 83, 97);
 pub(crate) const ERROR_RED: Color = Color::Rgb(248, 113, 113);
 
 pub(crate) const PLACEHOLDERS: &[&str] = &[

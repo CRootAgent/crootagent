@@ -484,3 +484,286 @@ fn test_third_party_skill_install_discovery_and_modes() {
     assert!(payload.contains("Skill Directory:"));
     assert!(payload.contains("scripts/search.py"));
 }
+
+#[tokio::test]
+async fn test_agent_emits_live_progress_updates() {
+    use std::sync::{Arc, Mutex};
+    use lontar::provider::{LlmProvider, ProviderResponse};
+    use lontar::session::{ChatMessage, ToolCall};
+    use lontar::tools::{ToolDefinition, ToolRegistry};
+
+    struct SequenceProvider {
+        calls: Mutex<usize>,
+        dir_path: String,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for SequenceProvider {
+        fn name(&self) -> &'static str {
+            "mockprov"
+        }
+        fn model(&self) -> &str {
+            "mock-model"
+        }
+        async fn chat(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[ToolDefinition],
+        ) -> anyhow::Result<ProviderResponse> {
+            let mut n = self.calls.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                Ok(ProviderResponse {
+                    content: None,
+                    reasoning: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call_1".to_string(),
+                        name: "list_dir".to_string(),
+                        arguments: serde_json::json!({ "path": self.dir_path }).to_string(),
+                    }]),
+                    model_name: "mock-model".to_string(),
+                    finish_reason: Some("tool_calls".to_string()),
+                    usage: None,
+                    failover: None,
+                })
+            } else {
+                Ok(ProviderResponse {
+                    content: Some("Selesai membaca direktori.".to_string()),
+                    reasoning: None,
+                    tool_calls: None,
+                    model_name: "mock-model".to_string(),
+                    finish_reason: Some("stop".to_string()),
+                    usage: None,
+                    failover: None,
+                })
+            }
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("README.txt"), "hello").unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let events_cb = events.clone();
+
+    let mut cfg = lontar::config::Config::default_without_env();
+    cfg.set_value_in_memory("language", "en").unwrap();
+
+    let provider = Arc::new(SequenceProvider {
+        calls: Mutex::new(0),
+        dir_path: tmp.path().to_string_lossy().to_string(),
+    });
+    let tools = ToolRegistry::new();
+    let mut agent = Agent::with_options(provider, tools, cfg, true, true);
+    agent.persist_session = false;
+    agent.progress_handler = Some(Arc::new(move |msg| {
+        events_cb.lock().unwrap().push(msg);
+    }));
+
+    let now = chrono::Utc::now();
+    let mut sess = lontar::session::Session {
+        id: "test-progress-session".to_string(),
+        name: "Progress Test".to_string(),
+        provider: "mockprov".to_string(),
+        model: "mock-model".to_string(),
+        created_at: now,
+        updated_at: now,
+        messages: Vec::new(),
+    };
+    let out = agent.step(&mut sess, "List directory").await.unwrap();
+    assert_eq!(out, "Selesai membaca direktori.");
+
+    let captured = events.lock().unwrap().clone();
+    assert!(captured.iter().any(|s| s.contains("Preparing context")));
+    assert!(captured.iter().any(|s| s.contains("mockprov") && s.contains("step 1")));
+    assert!(captured.iter().any(|s| s.contains("list_dir")));
+}
+
+#[test]
+fn test_sse_streaming_parsers_openai_anthropic_gemini() {
+    use std::sync::{Arc, Mutex};
+    use lontar::provider::anthropic::AnthropicStreamAcc;
+    use lontar::provider::gemini::GeminiStreamAcc;
+    use lontar::provider::openai::OpenAiStreamAcc;
+    use lontar::provider::{SseLineReader, StreamDelta, StreamDeltaCallback, ThinkStreamFilter};
+
+    // 1. SseLineReader handles split lines & CRLF + UTF-8 multi-byte
+    let mut reader = SseLineReader::default();
+    let p1 = reader.push_bytes("data: hal".as_bytes());
+    assert!(p1.is_empty());
+    let p2 = reader.push_bytes("o 世界\r\ndata: dua\n".as_bytes());
+    assert_eq!(p2, vec!["data: halo 世界".to_string(), "data: dua".to_string()]);
+
+    // 2. ThinkStreamFilter splits <think> even when tag is broken across chunks
+    let deltas = Arc::new(Mutex::new(Vec::<StreamDelta>::new()));
+    let deltas_ref = deltas.clone();
+    let cb: StreamDeltaCallback = Arc::new(move |d| deltas_ref.lock().unwrap().push(d));
+    let mut filter = ThinkStreamFilter::default();
+    filter.push_chunk("<thi", Some(&cb));
+    filter.push_chunk("nk>rahasia", Some(&cb));
+    filter.push_chunk("</thi", Some(&cb));
+    filter.push_chunk("nk>Hasil akhir", Some(&cb));
+    filter.finish(Some(&cb));
+    assert_eq!(filter.reasoning, "rahasia");
+    assert_eq!(filter.visible, "Hasil akhir");
+
+    // 3. OpenAI SSE accumulation (text + streamed tool_calls + usage)
+    let mut oai = OpenAiStreamAcc::new("openai", "gpt-4o".into());
+    oai.apply_sse_data(r#"{"choices":[{"delta":{"reasoning_content":"berpikir "}}]}"#, Some(&cb)).unwrap();
+    oai.apply_sse_data(r#"{"choices":[{"delta":{"content":"Halo "}}]}"#, Some(&cb)).unwrap();
+    oai.apply_sse_data(r#"{"choices":[{"delta":{"content":"dunia"}}]}"#, Some(&cb)).unwrap();
+    oai.apply_sse_data(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_","arguments":"{\"path\":"}}]}}]}"#, None).unwrap();
+    oai.apply_sse_data(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"\"a.rs\"}"}}]},"finish_reason":"tool_calls"}]}"#, None).unwrap();
+    oai.apply_sse_data(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#, None).unwrap();
+    assert!(oai.apply_sse_data("[DONE]", None).unwrap());
+    let oai_resp = oai.into_response(None);
+    assert_eq!(oai_resp.content.as_deref(), Some("Halo dunia"));
+    assert_eq!(oai_resp.reasoning.as_deref(), Some("berpikir"));
+    assert_eq!(oai_resp.tool_calls.as_ref().unwrap()[0].name, "read_file");
+    assert_eq!(oai_resp.usage.unwrap().total_tokens, 15);
+
+    // 4. Anthropic SSE accumulation
+    let mut ant = AnthropicStreamAcc::new("claude-3-5-sonnet".into());
+    ant.apply_sse_data(r#"{"type":"message_start","message":{"usage":{"input_tokens":12}}}"#, None).unwrap();
+    ant.apply_sse_data(r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"cek..."}}"#, None).unwrap();
+    ant.apply_sse_data(r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Siap!"}}"#, None).unwrap();
+    ant.apply_sse_data(r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_1","name":"list_dir"}}"#, None).unwrap();
+    ant.apply_sse_data(r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\".\"}"}}"#, None).unwrap();
+    ant.apply_sse_data(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":8}}"#, None).unwrap();
+    let ant_resp = ant.into_response();
+    assert_eq!(ant_resp.content.as_deref(), Some("Siap!"));
+    assert_eq!(ant_resp.reasoning.as_deref(), Some("cek..."));
+    assert_eq!(ant_resp.tool_calls.as_ref().unwrap()[0].name, "list_dir");
+    assert_eq!(ant_resp.usage.unwrap().total_tokens, 20);
+
+    // 5. Gemini SSE accumulation
+    let mut gem = GeminiStreamAcc::new("gemini-2.5-flash".into());
+    gem.apply_sse_data(r#"{"candidates":[{"content":{"parts":[{"text":"pikir","thought":true}]}}]}"#, None).unwrap();
+    gem.apply_sse_data(r#"{"candidates":[{"content":{"parts":[{"text":"Jawab "}]}},{"content":{}}]}"#, None).unwrap();
+    gem.apply_sse_data(r#"{"candidates":[{"content":{"parts":[{"text":"Gemini","thought":false},{"functionCall":{"name":"grep_search","args":{"query":"fn"}}}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":4,"totalTokenCount":9}}"#, None).unwrap();
+    let gem_resp = gem.into_response();
+    assert_eq!(gem_resp.content.as_deref(), Some("Jawab Gemini"));
+    assert_eq!(gem_resp.reasoning.as_deref(), Some("pikir"));
+    assert_eq!(gem_resp.tool_calls.as_ref().unwrap()[0].name, "grep_search");
+    assert_eq!(gem_resp.usage.unwrap().total_tokens, 9);
+}
+
+#[tokio::test]
+async fn test_agent_parallel_readonly_checkpoints_undo_and_compact() {
+    use std::sync::{Arc, Mutex};
+    use lontar::provider::{LlmProvider, ProviderResponse};
+    use lontar::session::{ChatMessage, ToolCall};
+    use lontar::tools::ToolRegistry;
+
+    struct MultiTurnProvider {
+        calls: Mutex<usize>,
+        target_file: String,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for MultiTurnProvider {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+        fn model(&self) -> &str {
+            "mock-1"
+        }
+        async fn chat(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[lontar::tools::ToolDefinition],
+        ) -> anyhow::Result<ProviderResponse> {
+            let mut n = self.calls.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                // Two parallel read-only tools + one write tool in order
+                Ok(ProviderResponse {
+                    content: None,
+                    reasoning: None,
+                    tool_calls: Some(vec![
+                        ToolCall {
+                            id: "ro_1".into(),
+                            name: "list_dir".into(),
+                            arguments: serde_json::json!({ "path": Path::new(&self.target_file).parent().unwrap().to_str().unwrap() }).to_string(),
+                        },
+                        ToolCall {
+                            id: "ro_2".into(),
+                            name: "repo_outline".into(),
+                            arguments: serde_json::json!({ "path": Path::new(&self.target_file).parent().unwrap().to_str().unwrap() }).to_string(),
+                        },
+                        ToolCall {
+                            id: "wr_1".into(),
+                            name: "write_file".into(),
+                            arguments: serde_json::json!({ "path": self.target_file, "content": "updated\n" }).to_string(),
+                        },
+                    ]),
+                    model_name: "mock-1".into(),
+                    finish_reason: Some("tool_calls".into()),
+                    usage: None,
+                    failover: None,
+                })
+            } else {
+                Ok(ProviderResponse {
+                    content: Some("Tuntas.".into()),
+                    reasoning: None,
+                    tool_calls: None,
+                    model_name: "mock-1".into(),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                    failover: None,
+                })
+            }
+        }
+    }
+
+    let tmp = tempdir().unwrap();
+    let fpath = tmp.path().join("demo.rs");
+    fs::write(&fpath, "pub fn orig() {}\n").unwrap();
+
+    let prov = Arc::new(MultiTurnProvider {
+        calls: Mutex::new(0),
+        target_file: fpath.to_string_lossy().to_string(),
+    });
+    let cfg = lontar::config::Config::default_without_env();
+    let mut agent = Agent::with_options(prov, ToolRegistry::new(), cfg, true, true);
+    agent.persist_session = false;
+
+    let now = chrono::Utc::now();
+    let mut sess = lontar::session::Session {
+        id: "s-par-undo".into(),
+        name: "Parallel Undo".into(),
+        provider: "mock".into(),
+        model: "mock-1".into(),
+        created_at: now,
+        updated_at: now,
+        messages: Vec::new(),
+    };
+    let out = agent.step(&mut sess, "Periksa dan perbarui").await.unwrap();
+    assert_eq!(out, "Tuntas.");
+    assert_eq!(fs::read_to_string(&fpath).unwrap(), "updated\n");
+
+    // Verify tool response order matched ro_1, ro_2, wr_1
+    let tool_ids: Vec<&str> = sess
+        .messages
+        .iter()
+        .filter(|m| m.role == "tool")
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
+    assert_eq!(tool_ids, vec!["ro_1", "ro_2", "wr_1"]);
+
+    // Verify /undo restores exact original bytes!
+    assert_eq!(agent.checkpoint_count(), 1);
+    let undo_msg = agent.undo_last_checkpoint().unwrap();
+    assert!(undo_msg.contains("Dikembalikan"));
+    assert_eq!(fs::read_to_string(&fpath).unwrap(), "pub fn orig() {}\n");
+
+    // Verify manual compaction preserves system + summary + tail
+    for i in 0..12 {
+        sess.messages.push(ChatMessage::user(format!("Prompt panjang ke-{} {}", i, "isi ".repeat(40))));
+        sess.messages.push(ChatMessage::assistant(Some(format!("Jawaban ke-{}", i)), None, None));
+    }
+    let compact = agent.compact_session(&mut sess, 4).await.unwrap();
+    assert!(compact.removed_messages > 5);
+    assert!(compact.after_tokens < compact.before_tokens);
+    assert_eq!(sess.messages[0].role, "system");
+}

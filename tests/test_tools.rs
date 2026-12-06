@@ -99,13 +99,14 @@ fn test_tool_registry() {
     assert!(!registry.is_destructive("web_search"));
     assert!(!registry.is_destructive("web_fetch"));
     assert!(!registry.is_destructive("media_inspect"));
+    assert!(!registry.is_destructive("repo_outline"));
     assert!(registry.is_destructive("media_process"));
     assert!(registry.is_destructive("media_generate"));
 
     let defs = registry.definitions();
-    assert_eq!(defs.len(), 12);
+    assert_eq!(defs.len(), 13);
     let ro_defs = registry.read_only_definitions();
-    assert_eq!(ro_defs.len(), 7);
+    assert_eq!(ro_defs.len(), 8);
 
     // PermissionMode behavior matrix
     let safe_cmd = json!({"command": "cargo test"});
@@ -393,4 +394,248 @@ async fn test_agent_hitl_confirm_handler_approve_and_reject() {
     // Sanity check structured diff builder handles edits
     let lines = DiffViewer::build_diff_lines(Path::new("PRD.md"), "a\n", "a\nb\n");
     assert!(lines.iter().any(|l| l.kind == DiffLineKind::Add && l.text == "+ b"));
+}
+
+#[tokio::test]
+async fn test_read_file_tool_reads_docx_with_line_numbers() {
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let docx_path = tmp.path().join("sample.docx");
+
+    let doc_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Bab 1: Ringkasan Dokumen</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Isi paragraf kedua tentang Lontar &amp; Arsitektur.</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(doc_xml).unwrap();
+    let compressed = enc.finish().unwrap();
+
+    let crc = {
+        let mut c = 0xffff_ffffu32;
+        for &b in doc_xml.iter() {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+            }
+        }
+        !c
+    };
+
+    let name = b"word/document.xml";
+    let mut zip_bytes = Vec::new();
+    let local_offset = zip_bytes.len() as u32;
+    zip_bytes.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    zip_bytes.extend_from_slice(&20u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&8u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&crc.to_le_bytes());
+    zip_bytes.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    zip_bytes.extend_from_slice(&(doc_xml.len() as u32).to_le_bytes());
+    zip_bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(name);
+    zip_bytes.extend_from_slice(&compressed);
+
+    let cd_offset = zip_bytes.len() as u32;
+    zip_bytes.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    zip_bytes.extend_from_slice(&20u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&20u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&8u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&crc.to_le_bytes());
+    zip_bytes.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    zip_bytes.extend_from_slice(&(doc_xml.len() as u32).to_le_bytes());
+    zip_bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u32.to_le_bytes());
+    zip_bytes.extend_from_slice(&local_offset.to_le_bytes());
+    zip_bytes.extend_from_slice(name);
+
+    let cd_size = (zip_bytes.len() as u32) - cd_offset;
+    zip_bytes.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&1u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&1u16.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_size.to_le_bytes());
+    zip_bytes.extend_from_slice(&cd_offset.to_le_bytes());
+    zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+
+    std::fs::write(&docx_path, &zip_bytes).unwrap();
+
+    let registry = ToolRegistry::new();
+    let out = registry
+        .execute("read_file", &serde_json::json!({ "path": docx_path.to_str().unwrap() }))
+        .await
+        .expect("read_file should read .docx without binary UTF-8 error");
+    assert!(out.contains("Bab 1: Ringkasan Dokumen"));
+    assert!(out.contains("Isi paragraf kedua tentang Lontar & Arsitektur."));
+}
+
+#[tokio::test]
+async fn test_edit_file_ambiguity_guard_and_atomic_multihunk() {
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("app.rs");
+    std::fs::write(&p, "let v = 1;\nlet v = 1;\nlet keep = 2;\n").unwrap();
+
+    let edit = EditFileTool;
+    let ambig = edit
+        .execute(&json!({
+            "path": p.to_str().unwrap(),
+            "target": "let v = 1;",
+            "replacement": "let v = 9;"
+        }))
+        .await;
+    assert!(ambig.is_err(), "Ambiguous multiple match without replace_all must error");
+    let err_txt = format!("{:#}", ambig.unwrap_err());
+    assert!(err_txt.contains("1, 2"));
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "let v = 1;\nlet v = 1;\nlet keep = 2;\n");
+
+    // Failed second hunk must NOT leave partial hunk #1 written to disk
+    let atomic_fail = edit
+        .execute(&json!({
+            "path": p.to_str().unwrap(),
+            "edits": [
+                { "target": "let keep = 2;", "replacement": "let keep = 3;" },
+                { "target": "DOES_NOT_EXIST", "replacement": "x" }
+            ]
+        }))
+        .await;
+    assert!(atomic_fail.is_err());
+    assert!(std::fs::read_to_string(&p).unwrap().contains("let keep = 2;"));
+
+    // replace_all + second hunk cleanly succeed
+    let ok = edit
+        .execute(&json!({
+            "path": p.to_str().unwrap(),
+            "edits": [
+                { "target": "let v = 1;", "replacement": "let v = 9;", "replace_all": true },
+                { "target": "let keep = 2;", "replacement": "let keep = 3;" }
+            ]
+        }))
+        .await
+        .unwrap();
+    assert!(ok.contains("+let keep = 3;"));
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "let v = 9;\nlet v = 9;\nlet keep = 3;\n");
+}
+
+#[tokio::test]
+async fn test_gitignore_grep_find_and_repo_outline() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "*.secret\nignored_dir/\n").unwrap();
+    std::fs::create_dir(dir.path().join("ignored_dir")).unwrap();
+    std::fs::write(dir.path().join("ignored_dir/leak.rs"), "pub fn hidden_token() {}\n").unwrap();
+    std::fs::write(dir.path().join("key.secret"), "TOP_SECRET_NEEDLE\n").unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        "pub struct Engine;\npub fn boot_engine() {\n    // TOP_SECRET_NEEDLE\n}\n",
+    )
+    .unwrap();
+
+    let find = FindFilesTool;
+    let found = find.execute(&json!({ "path": dir.path().to_str().unwrap() })).await.unwrap();
+    assert!(found.contains("lib.rs"));
+    assert!(!found.contains("key.secret"));
+    assert!(!found.contains("leak.rs"));
+
+    let grep = GrepSearchTool;
+    let hits = grep
+        .execute(&json!({
+            "path": dir.path().to_str().unwrap(),
+            "query": "TOP_SECRET_NEEDLE",
+            "file_pattern": "*.rs",
+            "context_lines": 1
+        }))
+        .await
+        .unwrap();
+    assert!(hits.contains("lib.rs"));
+    assert!(!hits.contains("key.secret"));
+
+    let outline = RepoOutlineTool;
+    let map = outline.execute(&json!({ "path": dir.path().to_str().unwrap() })).await.unwrap();
+    assert!(map.contains("L1: pub struct Engine"));
+    assert!(map.contains("L2: pub fn boot_engine()"));
+    assert!(!map.contains("hidden_token"));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn test_macos_seatbelt_sandbox_blocks_system_write() {
+    let dir = tempdir().unwrap();
+    let tool = RunCommandTool;
+    let ok = tool
+        .execute(&json!({
+            "command": "echo sandbox_ok > ok.txt && cat ok.txt",
+            "cwd": dir.path().to_str().unwrap(),
+            "sandbox": true
+        }))
+        .await
+        .unwrap();
+    assert!(ok.contains("Exit Code: 0"));
+    assert!(ok.contains("sandbox_ok"));
+
+    let blocked = tool
+        .execute(&json!({
+            "command": "touch /usr/lontar_sandbox_deny_test",
+            "cwd": dir.path().to_str().unwrap(),
+            "sandbox": true
+        }))
+        .await
+        .unwrap();
+    assert!(!blocked.contains("Exit Code: 0"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_stdio_mcp_client_discovery_and_execution() {
+    use lontar::config::Config;
+    use lontar::mcp::{discover_mcp_tools, McpServerConfig};
+
+    let py_or_sh = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"demo","version":"1.0"}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"Echo ping","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}}}]}}'
+      ;;
+    *'"method":"tools/call"'*)
+      echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"pong-from-mcp"}]}}'
+      ;;
+  esac
+done
+"#;
+    let mut cfg = Config::default_without_env();
+    cfg.mcp_servers.insert(
+        "demo".to_string(),
+        McpServerConfig {
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), py_or_sh.to_string()],
+            env: Default::default(),
+            enabled: true,
+        },
+    );
+
+    let (tools, statuses) = discover_mcp_tools(&cfg).await;
+    assert_eq!(statuses.len(), 1);
+    assert!(statuses[0].connected, "MCP error: {:?}", statuses[0].error);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name(), "mcp__demo__ping");
+    let out = tools[0].execute(&json!({ "msg": "hi" })).await.unwrap();
+    assert!(out.contains("pong-from-mcp"));
 }

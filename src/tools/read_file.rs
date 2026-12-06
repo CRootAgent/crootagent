@@ -1,4 +1,5 @@
 use super::Tool;
+use crate::document::DocumentEngine;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -14,7 +15,7 @@ impl Tool for ReadFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Membaca isi file teks dengan nomor baris. Mendukung pembacaan seluruh file atau rentang baris tertentu (start_line, end_line)."
+        "Membaca isi file lokal (teks, kode sumber, PDF, maupun Word .docx) dengan nomor baris. Mendukung pembacaan seluruh file atau rentang baris tertentu (start_line, end_line)."
     }
 
     fn parameters(&self) -> Value {
@@ -49,8 +50,19 @@ impl Tool for ReadFileTool {
             anyhow::bail!("File '{}' tidak ditemukan.", path_str);
         }
 
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Gagal membaca file '{}'", path_str))?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+
+        let content = if ext == "docx" || ext == "pdf" {
+            DocumentEngine::extract_text(path, &ext)
+                .with_context(|| format!("Gagal mengekstrak isi {} '{}'", ext.to_uppercase(), path_str))?
+        } else {
+            fs::read_to_string(path)
+                .with_context(|| format!("Gagal membaca file '{}'", path_str))?
+        };
 
         let start_line = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
         let end_line = args.get("end_line").and_then(|v| v.as_u64()).map(|v| v as usize);

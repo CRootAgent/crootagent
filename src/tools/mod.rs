@@ -4,8 +4,10 @@ pub mod grep_search;
 pub mod list_dir;
 pub mod media;
 pub mod read_file;
+pub mod repo_outline;
 pub mod run_command;
 pub mod web_examine;
+pub mod workspace_ignore;
 pub mod write_file;
 
 use crate::config::PermissionMode;
@@ -21,6 +23,7 @@ pub use grep_search::GrepSearchTool;
 pub use list_dir::ListDirTool;
 pub use media::{MediaGenerateTool, MediaInspectTool, MediaProcessTool};
 pub use read_file::ReadFileTool;
+pub use repo_outline::RepoOutlineTool;
 pub use run_command::RunCommandTool;
 pub use web_examine::{WebFetchTool, WebSearchTool};
 pub use write_file::WriteFileTool;
@@ -65,6 +68,7 @@ impl Default for ToolRegistry {
         registry.register(Arc::new(MediaInspectTool));
         registry.register(Arc::new(MediaProcessTool));
         registry.register(Arc::new(MediaGenerateTool));
+        registry.register(Arc::new(RepoOutlineTool));
         registry
     }
 }
@@ -82,6 +86,10 @@ impl ToolRegistry {
     #[allow(dead_code)]
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.get(name).cloned()
+    }
+
+    pub fn unregister_prefix(&mut self, prefix: &str) {
+        self.tools.retain(|name, _| !name.starts_with(prefix));
     }
 
     pub fn is_destructive(&self, name: &str) -> bool {
@@ -159,10 +167,12 @@ fn is_risky_shell_command(cmd_lower: &str) -> bool {
     let risky_tokens = [
         "rm ",
         "rm\t",
+        "rm -",
         "rmdir ",
         "sudo ",
         "mkfs",
         "dd ",
+        "dd if=",
         "chmod ",
         "chown ",
         "shutdown",
@@ -175,6 +185,17 @@ fn is_risky_shell_command(cmd_lower: &str) -> bool {
         "| sh",
         "| bash",
         "| zsh",
+        "eval ",
+        "base64 -d",
+        "$(",
+        "`",
+        "curl ",
+        "wget ",
+        "python -c",
+        "python3 -c",
+        "node -e",
+        "launchctl",
+        "systemctl",
         "invoke-expression",
         "del /",
         "format ",

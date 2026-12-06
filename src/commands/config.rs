@@ -1,10 +1,77 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use colored::*;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use std::io::{self, IsTerminal, Write};
 
 use lontar::cli::ConfigCommands;
 use lontar::config::Config;
+use lontar::sync::{
+    export_bundle_from_persisted_path, import_bundle_source_to_path, validate_pin,
+};
 
 use super::mask_key;
+
+fn read_secret_pin(prompt_label: &str) -> Result<String> {
+    if !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        io::stdin().read_line(&mut buf)?;
+        return Ok(buf.trim_end_matches(&['\r', '\n'][..]).to_string());
+    }
+
+    print!("{}", prompt_label);
+    io::stdout().flush()?;
+    enable_raw_mode().context("Gagal masuk mode raw terminal")?;
+
+    let mut pin = String::new();
+    let res: Result<String> = loop {
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => match k.code {
+                KeyCode::Enter => {
+                    println!();
+                    break Ok(pin);
+                }
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    println!();
+                    break Err(anyhow::anyhow!("Dibatalkan pengguna."));
+                }
+                KeyCode::Backspace => {
+                    pin.pop();
+                }
+                KeyCode::Char(c) => {
+                    pin.push(c);
+                }
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(e) => break Err(anyhow::anyhow!("Gagal membaca input PIN: {}", e)),
+        }
+    };
+
+    let _ = disable_raw_mode();
+    res
+}
+
+fn resolve_pin(explicit: Option<String>, confirm_new: bool) -> Result<String> {
+    match explicit {
+        Some(p) => {
+            validate_pin(&p)?;
+            Ok(p)
+        }
+        None => {
+            let is_tty = io::stdin().is_terminal();
+            let p1 = read_secret_pin("Masukkan PIN enkripsi Lontar (min 4 karakter): ")?;
+            validate_pin(&p1)?;
+            if confirm_new && is_tty {
+                let p2 = read_secret_pin("Ulangi PIN: ")?;
+                if p1 != p2 {
+                    anyhow::bail!("Konfirmasi PIN tidak cocok.");
+                }
+            }
+            Ok(p1)
+        }
+    }
+}
 
 pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config) -> Result<()> {
     match action.unwrap_or(ConfigCommands::Show) {
@@ -13,6 +80,7 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
             println!("{}", "               🔧 Konfigurasi LONTAR CLI                   ".bold().cyan());
             println!("{}", "═══════════════════════════════════════════════════════════".cyan());
             println!("Path Config       : {:?}", Config::config_path());
+            println!("Bahasa / Language : {} ({})", config.effective_language().menu_label(), config.effective_language().code());
             println!("Provider Default  : {}", config.default_provider.green().bold());
             println!(
                 "Auto Confirm (HITL): {}",
@@ -47,6 +115,61 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
             let def = Config::default();
             def.save()?;
             println!("{} Berhasil menginisialisasi config baru di {:?}", "✔".green().bold(), Config::config_path());
+        }
+        ConfigCommands::Language { code } => {
+            if let Some(raw) = code {
+                config.set_value("language", &raw)?;
+                let lang = config.effective_language();
+                println!("{} {} ({})", "✔".green().bold(), lang.menu_label(), lang.code());
+            } else {
+                println!(
+                    "Bahasa aktif: {} ({})",
+                    config.effective_language().menu_label().bold(),
+                    config.effective_language().code()
+                );
+                println!("\nBahasa populer tersedia:");
+                for (idx, l) in lontar::i18n::UiLang::all().iter().enumerate() {
+                    let marker = if *l == config.effective_language() { "*" } else { " " };
+                    println!("  {} {:>2}. {:<4}  {}", marker, idx + 1, l.code(), l.menu_label());
+                }
+                println!("\nGunakan: lontar config language <kode>  (contoh: lontar config language id)");
+            }
+        }
+        ConfigCommands::Export { out, pin, copy } => {
+            let resolved_pin = resolve_pin(pin, true)?;
+            let bundle = export_bundle_from_persisted_path(&Config::config_path(), &resolved_pin, "cli")?;
+            if let Some(ref path) = out {
+                std::fs::write(path, &bundle)
+                    .with_context(|| format!("Gagal menyimpan paket kunci ke {:?}", path))?;
+                println!(
+                    "{} Paket kunci Lontar berhasil disimpan ke {:?}",
+                    "✔".green().bold(),
+                    path
+                );
+            }
+            if copy {
+                let _ = lontar::tui::clipboard::copy_to_clipboard(&bundle);
+                println!("{} Teks paket `lontar1.` disalin ke clipboard.", "✔".green().bold());
+            }
+            if out.is_none() {
+                println!("{}", bundle);
+            }
+        }
+        ConfigCommands::Import { source, pin, replace } => {
+            let resolved_pin = resolve_pin(pin, false)?;
+            let summary = import_bundle_source_to_path(
+                &source,
+                &resolved_pin,
+                &Config::config_path(),
+                replace,
+            )?;
+            println!(
+                "{} Paket kunci Lontar dari '{}' berhasil diimpor ({} provider aktif, default: {}).",
+                "✔".green().bold(),
+                summary.source,
+                summary.imported_providers,
+                summary.default_provider.cyan().bold()
+            );
         }
     }
     Ok(())

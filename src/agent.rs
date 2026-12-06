@@ -2,18 +2,20 @@ use anyhow::Result;
 use colored::*;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::task::JoinSet;
 
 use crate::config::{Config, PermissionMode};
 use crate::db::Database;
 use crate::diff::{DiffLineKind, DiffPreviewLine, DiffViewer};
 use crate::document::DocumentEngine;
 use crate::media::MediaEngine;
-use crate::provider::{FailoverInfo, LlmProvider, TokenUsage};
+use crate::provider::{FailoverInfo, LlmProvider, StreamDeltaCallback, TokenUsage};
 use crate::router::HealthRegistry;
 use crate::session::{ChatMessage, MediaAttachment, Session, SessionStore};
 use crate::skills;
+use crate::tools::edit_file::compute_edited_content;
 use crate::tools::ToolRegistry;
 
 #[derive(Debug, Clone)]
@@ -29,6 +31,25 @@ pub type ConfirmCallback = Arc<
         + Send
         + Sync,
 >;
+
+pub type ProgressCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct FileCheckpoint {
+    pub path: PathBuf,
+    pub existed: bool,
+    pub previous_bytes: Option<Vec<u8>>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompactOutcome {
+    pub removed_messages: usize,
+    pub before_tokens: usize,
+    pub after_tokens: usize,
+    pub used_llm_summary: bool,
+    pub summary_preview: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct StepOutcome {
@@ -47,8 +68,11 @@ pub struct Agent {
     pub db: Option<Arc<std::sync::Mutex<Database>>>,
     pub quiet: bool,
     pub confirm_handler: Option<ConfirmCallback>,
+    pub progress_handler: Option<ProgressCallback>,
+    pub stream_handler: Option<StreamDeltaCallback>,
     pub persist_session: bool,
     pub health: Arc<std::sync::Mutex<HealthRegistry>>,
+    pub checkpoints: Arc<std::sync::Mutex<Vec<FileCheckpoint>>>,
 }
 
 impl Clone for Agent {
@@ -61,13 +85,257 @@ impl Clone for Agent {
             db: self.db.clone(),
             quiet: self.quiet,
             confirm_handler: self.confirm_handler.clone(),
+            progress_handler: self.progress_handler.clone(),
+            stream_handler: self.stream_handler.clone(),
             persist_session: self.persist_session,
             health: self.health.clone(),
+            checkpoints: self.checkpoints.clone(),
         }
     }
 }
 
 impl Agent {
+    pub fn emit_progress(&self, msg: impl Into<String>) {
+        if let Some(cb) = &self.progress_handler {
+            cb(msg.into());
+        }
+    }
+
+    pub fn checkpoint_count(&self) -> usize {
+        self.checkpoints.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn capture_checkpoint(&self, path: &Path, label: &str) {
+        let existed = path.exists();
+        let previous_bytes = if existed && path.is_file() {
+            fs::read(path).ok()
+        } else {
+            None
+        };
+        if existed && previous_bytes.is_none() {
+            return;
+        }
+        if let Ok(mut guard) = self.checkpoints.lock() {
+            guard.push(FileCheckpoint {
+                path: path.to_path_buf(),
+                existed,
+                previous_bytes,
+                label: label.to_string(),
+            });
+            if guard.len() > 40 {
+                let overflow = guard.len() - 40;
+                guard.drain(0..overflow);
+            }
+        }
+    }
+
+    pub fn undo_last_checkpoint(&self) -> Result<String> {
+        let cp = {
+            let mut guard = self
+                .checkpoints
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Gagal mengunci stack checkpoint"))?;
+            guard
+                .pop()
+                .ok_or_else(|| anyhow::anyhow!("Belum ada perubahan file yang bisa di-undo."))?
+        };
+        if cp.existed {
+            let bytes = cp.previous_bytes.unwrap_or_default();
+            if let Some(parent) = cp.path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            fs::write(&cp.path, bytes)?;
+            Ok(format!(
+                "✔ Dikembalikan: `{}` ke kondisi sebelum `{}`.",
+                cp.path.display(),
+                cp.label
+            ))
+        } else {
+            if cp.path.exists() {
+                fs::remove_file(&cp.path)?;
+            }
+            Ok(format!(
+                "✔ Dihapus berkas baru `{}` (rollback `{}`).",
+                cp.path.display(),
+                cp.label
+            ))
+        }
+    }
+
+    pub fn estimate_session_tokens(messages: &[ChatMessage]) -> usize {
+        messages
+            .iter()
+            .map(|m| {
+                let c_len = m.content.as_deref().map(|s| s.len()).unwrap_or(0);
+                let t_len = m
+                    .tool_calls
+                    .as_ref()
+                    .map(|calls| {
+                        calls
+                            .iter()
+                            .map(|c| c.name.len() + c.arguments.len())
+                            .sum::<usize>()
+                    })
+                    .unwrap_or(0);
+                (c_len + t_len) / 4 + 12
+            })
+            .sum()
+    }
+
+    fn deterministic_compact_summary(older: &[ChatMessage]) -> String {
+        let mut bullets = Vec::new();
+        for msg in older {
+            match msg.role.as_str() {
+                "user" => {
+                    if let Some(c) = msg.content.as_deref() {
+                        let clean: String = c.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if !clean.is_empty() {
+                            let clip: String = clean.chars().take(160).collect();
+                            bullets.push(format!("- [User] {}", clip));
+                        }
+                    }
+                }
+                "assistant" => {
+                    if let Some(calls) = &msg.tool_calls {
+                        let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+                        if !names.is_empty() {
+                            bullets.push(format!("- [Tools] {}", names.join(", ")));
+                        }
+                    }
+                    if let Some(c) = msg.content.as_deref() {
+                        let clean: String = c.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if !clean.is_empty() {
+                            let clip: String = clean.chars().take(180).collect();
+                            bullets.push(format!("- [Assistant] {}", clip));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if bullets.len() >= 18 {
+                break;
+            }
+        }
+        format!(
+            "=== RINGKASAN KONTEKS SESI TERKOMPAK ({} pesan) ===\n{}",
+            older.len(),
+            bullets.join("\n")
+        )
+    }
+
+    pub async fn compact_session(
+        &self,
+        session: &mut Session,
+        keep_recent: usize,
+    ) -> Result<CompactOutcome> {
+        let before_tokens = Self::estimate_session_tokens(&session.messages);
+        let has_system = session
+            .messages
+            .first()
+            .map(|m| m.role == "system")
+            .unwrap_or(false);
+        let body_start = if has_system { 1 } else { 0 };
+        let body_len = session.messages.len().saturating_sub(body_start);
+
+        if body_len <= keep_recent.max(2) {
+            anyhow::bail!("Percakapan masih singkat ({} pesan), belum perlu dikompak.", body_len);
+        }
+
+        let mut split_at = session.messages.len().saturating_sub(keep_recent);
+        // Never slice right in the middle of tool responses orphaned from their assistant tool_calls
+        while split_at > body_start
+            && session
+                .messages
+                .get(split_at)
+                .map(|m| m.role == "tool")
+                .unwrap_or(false)
+        {
+            split_at -= 1;
+        }
+        if split_at <= body_start {
+            anyhow::bail!("Belum ada cukup pesan lama di luar giliran aktif untuk dikompak.");
+        }
+
+        let older = session.messages[body_start..split_at].to_vec();
+        let removed_messages = older.len();
+
+        let mut digest_lines = Vec::new();
+        for msg in &older {
+            let clip: String = msg
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .take(400)
+                .collect();
+            if !clip.trim().is_empty() {
+                digest_lines.push(format!("[{}] {}", msg.role, clip));
+            }
+        }
+        let compact_prompt = vec![
+            ChatMessage::system(
+                "Ringkas riwayat percakapan berikut secara faktual dalam <= 12 poin singkat: keputusan pengguna, path berkas yang disentuh, fakta teknis, dan status tugas.".to_string(),
+            ),
+            ChatMessage::user(digest_lines.join("\n\n")),
+        ];
+
+        let (summary_text, used_llm_summary) = match self.provider.chat(&compact_prompt, &[]).await {
+            Ok(resp) if resp.content.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) => (
+                format!(
+                    "=== RINGKASAN KONTEKS SESI TERKOMPAK ({} pesan) ===\n{}",
+                    removed_messages,
+                    resp.content.unwrap_or_default().trim()
+                ),
+                true,
+            ),
+            _ => (Self::deterministic_compact_summary(&older), false),
+        };
+
+        let summary_preview: String = summary_text.lines().take(5).collect::<Vec<_>>().join("\n");
+        let mut compacted = Vec::with_capacity(1 + 1 + (session.messages.len() - split_at));
+        if has_system {
+            compacted.push(session.messages[0].clone());
+        }
+        compacted.push(ChatMessage::user(summary_text));
+        compacted.extend(session.messages[split_at..].iter().cloned());
+        session.messages = compacted;
+        if self.persist_session {
+            SessionStore::save(session)?;
+        }
+
+        let after_tokens = Self::estimate_session_tokens(&session.messages);
+        Ok(CompactOutcome {
+            removed_messages,
+            before_tokens,
+            after_tokens,
+            used_llm_summary,
+            summary_preview,
+        })
+    }
+
+    pub async fn sync_mcp_tools(&mut self) -> Vec<crate::mcp::McpServerStatus> {
+        self.tools.unregister_prefix("mcp__");
+        let (mcp_tools, statuses) = crate::mcp::discover_mcp_tools(&self.config).await;
+        for tool in mcp_tools {
+            self.tools.register(tool);
+        }
+        statuses
+    }
+
+    fn tool_progress_detail(args: &serde_json::Value) -> String {
+        for key in ["path", "query", "url", "command"] {
+            if let Some(val) = args.get(key).and_then(|v| v.as_str()) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        String::new()
+    }
+
     pub fn update_provider(&mut self, provider_name: &str, model_override: Option<&str>) {
         if let Ok(mut router) = crate::router::LlmRouter::with_health(
             provider_name,
@@ -76,6 +344,7 @@ impl Agent {
             self.health.clone(),
         ) {
             router.quiet = self.quiet;
+            router.progress_handler = self.progress_handler.clone();
             self.provider = Arc::new(router);
         }
     }
@@ -110,8 +379,11 @@ impl Agent {
             db,
             quiet,
             confirm_handler: None,
+            progress_handler: None,
+            stream_handler: None,
             persist_session: true,
             health: Arc::new(std::sync::Mutex::new(HealthRegistry::default())),
+            checkpoints: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -120,6 +392,7 @@ impl Agent {
     }
 
     pub fn system_prompt_for_config(config: &Config) -> String {
+        let lang = config.effective_language();
         let cwd = std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| ".".to_string());
@@ -139,11 +412,12 @@ impl Agent {
         format!(
             r#"Anda adalah LONTAR CLI, asisten rekayasa perangkat lunak dan riset dokumen presisi berbasis Rust.
 Direktori kerja aktif: {}
+{}
 
 Prinsip Penalaran & Eksekusi (WAJIB diikuti):
 1. Rencanakan langkah secara internal dan sistematis sebelum menjawab atau memanggil tool. Jangan terburu-buru menebak isi file atau fakta teknis.
 2. Jangan asal membuat asumsi pada prompt sederhana atau multi-tafsir: bila permintaan tugas masih singkat, umum, atau kurang rinci (misalnya "buat aplikasi keuangan", "perbaiki project ini", atau "buatkan landing page" tanpa rincian stack, ruang lingkup, target berkas, atau fitur prioritas), JANGAN langsung menulis file atau mengeksekusi perubahan. Konfirmasi dulu dengan 1 sampai 3 pertanyaan singkat disertai opsi pilihan bernomor yang jelas (beserta 1 opsi rekomendasi) agar pengguna bisa memilih keinginannya terlebih dahulu. Untuk pertanyaan faktual/informatif langsung (seperti "apakah kamu tau X?" atau "jelaskan file ini"), langsung jawab/telusuri tanpa menunda.
-3. Untuk codebase/berkas lokal: selalu telusuri dengan `find_files`, `grep_search`, `list_dir`, dan baca bagian relevan dengan `read_file` sebelum menyarankan atau menulis perubahan (`edit_file`/`write_file`).
+3. Untuk codebase/berkas lokal: gunakan `repo_outline` untuk memetakan struktur simbol dengan hemat token, lalu telusuri via `find_files`, `grep_search`, `list_dir`, dan `read_file` (mendukung teks, PDF, dan DOCX lokal) sebelum melakukan edit (`edit_file` unik atau array multi-hunk atomik `edits` / `write_file`).
 4. Untuk informasi eksternal/terbaru/dokumentasi web: gunakan `web_search` dan `web_fetch` untuk memeriksa sumber nyata, lalu sertakan URL referensi yang benar-benar dibaca.
 5. Selesaikan seluruh sub-tugas permintaan pengguna secara tuntas sebelum menyimpulkan. Verifikasi kode/hasil dengan `run_command` bila relevan.
 6. Gunakan pemformatan Markdown yang jelas dan ringkas (heading, poin, blok kode). Hindari tabel ASCII sangat lebar.
@@ -152,6 +426,7 @@ Prinsip Penalaran & Eksekusi (WAJIB diikuti):
 Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<nama>` atau `/skill <nama>`):
 {}"#,
             cwd,
+            lang.ai_reply_directive(),
             skill_list.join("\n")
         )
     }
@@ -367,6 +642,9 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
             format!("{}\n\nPermintaan Pengguna:\n{}", blocks.join("\n\n---\n\n"), user_input)
         };
 
+        let lang = self.config.effective_language();
+        self.emit_progress(crate::i18n::fmt_preparing_context(lang));
+
         // Process @filename & @media mentions
         let (processed_input, mut inline_attachments) = Self::process_inline_mentions_with_media(&skill_augmented_input);
         let mut combined_attachments = explicit_attachments;
@@ -447,15 +725,40 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
             );
         }
 
+        if self.config.auto_compact
+            && session.messages.len() > 10
+            && Self::estimate_session_tokens(&session.messages) >= self.config.compact_threshold_tokens
+        {
+            self.emit_progress(match lang {
+                crate::i18n::UiLang::Id => "Meringkas konteks sesi otomatis...".to_string(),
+                crate::i18n::UiLang::En => "Auto-compacting conversation context...".to_string(),
+                _ => "Auto-compacting conversation context...".to_string(),
+            });
+            let _ = self.compact_session(session, 6).await;
+        }
+
         while iterations < max_iter {
             iterations += 1;
+            if let Some(cb) = &self.stream_handler {
+                cb(crate::provider::StreamDelta::Reset);
+            }
+            self.emit_progress(crate::i18n::fmt_calling_provider(
+                lang,
+                self.provider.active_provider_name(),
+                self.provider.model(),
+                iterations,
+            ));
 
             let tool_defs = if allow_tools {
                 self.tools.definitions()
             } else {
                 self.tools.read_only_definitions()
             };
-            let response = match self.provider.chat(&session.messages, &tool_defs).await {
+            let response = match self
+                .provider
+                .chat_stream(&session.messages, &tool_defs, self.stream_handler.as_ref())
+                .await
+            {
                 Ok(resp) => resp,
                 Err(err) => {
                     if !self.quiet {
@@ -510,8 +813,101 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                 _ => break,
             };
 
-            // Execute requested tools
-            for call in tool_calls {
+            // Execute requested tools (parallelize consecutive read-only calls that need no approval)
+            let perm = self.effective_permission();
+            let parsed_list: Vec<serde_json::Value> = tool_calls
+                .iter()
+                .map(|call| {
+                    serde_json::from_str(&call.arguments)
+                        .unwrap_or_else(|_| serde_json::json!({ "raw": call.arguments }))
+                })
+                .collect();
+
+            let mut idx = 0usize;
+            while idx < tool_calls.len() {
+                let is_parallelizable = |pos: usize| {
+                    let c = &tool_calls[pos];
+                    let a = &parsed_list[pos];
+                    !self.tools.is_destructive(&c.name) && !self.tools.requires_approval(&c.name, a, perm)
+                };
+
+                if is_parallelizable(idx) && idx + 1 < tool_calls.len() && is_parallelizable(idx + 1) {
+                    let mut end = idx + 2;
+                    while end < tool_calls.len() && is_parallelizable(end) {
+                        end += 1;
+                    }
+                    let batch_len = end - idx;
+                    self.emit_progress(match lang {
+                        crate::i18n::UiLang::Id => format!("Menjalankan {} tool read-only paralel...", batch_len),
+                        _ => format!("Running {} read-only tools in parallel...", batch_len),
+                    });
+
+                    let mut set = JoinSet::new();
+                    for offset in 0..batch_len {
+                        let pos = idx + offset;
+                        let reg = self.tools.clone();
+                        let name = tool_calls[pos].name.clone();
+                        let args = parsed_list[pos].clone();
+                        set.spawn(async move {
+                            let res = reg.execute(&name, &args).await;
+                            (offset, res)
+                        });
+                    }
+
+                    let mut results: Vec<Option<(usize, Result<String>)>> =
+                        (0..batch_len).map(|_| None).collect();
+                    while let Some(joined) = set.join_next().await {
+                        if let Ok((offset, res)) = joined {
+                            results[offset] = Some((offset, res));
+                        }
+                    }
+
+                    for (offset, item) in results.into_iter().enumerate() {
+                        let pos = idx + offset;
+                        let call = &tool_calls[pos];
+                        let parsed_args = &parsed_list[pos];
+                        if !self.quiet {
+                            println!(
+                                "\n{} {}",
+                                "🔧 Memanggil Perkakas (paralel):".bold().magenta(),
+                                call.name.bold().yellow()
+                            );
+                        }
+                        let tool_output = match item {
+                            Some((_, Ok(res))) => {
+                                let label = if let Some(p) = parsed_args.get("path").and_then(|v| v.as_str()) {
+                                    format!("{} `{}`", call.name, p)
+                                } else {
+                                    call.name.clone()
+                                };
+                                executed_actions.push(label);
+                                res
+                            }
+                            Some((_, Err(err))) => format!("Error eksekusi {}: {:#}", call.name, err),
+                            None => format!("Error eksekusi {}: task gagal", call.name),
+                        };
+                        session
+                            .messages
+                            .push(ChatMessage::tool_response(call.id.clone(), tool_output));
+                    }
+                    if self.persist_session {
+                        SessionStore::save(session)?;
+                    }
+                    idx = end;
+                    continue;
+                }
+
+                let call = &tool_calls[idx];
+                let mut parsed_args = parsed_list[idx].clone();
+                if call.name == "run_command"
+                    && self.config.sandbox_shell
+                    && parsed_args.get("sandbox").is_none()
+                {
+                    if let Some(obj) = parsed_args.as_object_mut() {
+                        obj.insert("sandbox".to_string(), serde_json::json!(true));
+                    }
+                }
+
                 if !self.quiet {
                     println!(
                         "\n{} {}",
@@ -520,15 +916,10 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                     );
                 }
 
-                let parsed_args: serde_json::Value =
-                    serde_json::from_str(&call.arguments).unwrap_or_else(|_| {
-                        serde_json::json!({ "raw": call.arguments })
-                    });
-
                 // Permission-aware Human-In-The-Loop confirmation check
                 let mut allow = true;
-                let perm = self.effective_permission();
                 if self.tools.requires_approval(&call.name, &parsed_args, perm) {
+                    self.emit_progress(crate::i18n::fmt_waiting_confirm(lang, &call.name));
                     if let Some(handler) = &self.confirm_handler {
                         if let Some(req) = Self::build_confirm_request(&call.name, &parsed_args) {
                             allow = handler(req).await;
@@ -545,15 +936,14 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                             allow = Self::prompt_simple_confirmation(&call.name)?;
                         }
                     } else if call.name == "edit_file" {
-                        if let (Some(path_str), Some(target), Some(replacement)) = (
-                            parsed_args.get("path").and_then(|v| v.as_str()),
-                            parsed_args.get("target").and_then(|v| v.as_str()),
-                            parsed_args.get("replacement").and_then(|v| v.as_str()),
-                        ) {
+                        if let Some(path_str) = parsed_args.get("path").and_then(|v| v.as_str()) {
                             let path = Path::new(path_str);
                             let old_content = fs::read_to_string(path).unwrap_or_default();
-                            let new_content = old_content.replace(target, replacement);
-                            allow = DiffViewer::prompt_diff_confirmation(path, &old_content, &new_content, false);
+                            if let Ok((new_content, _)) = compute_edited_content(&old_content, &parsed_args) {
+                                allow = DiffViewer::prompt_diff_confirmation(path, &old_content, &new_content, false);
+                            } else {
+                                allow = Self::prompt_simple_confirmation(&call.name)?;
+                            }
                         } else {
                             allow = Self::prompt_simple_confirmation(&call.name)?;
                         }
@@ -563,6 +953,13 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                 }
 
                 let tool_output = if allow {
+                    if call.name == "write_file" || call.name == "edit_file" {
+                        if let Some(p) = parsed_args.get("path").and_then(|v| v.as_str()) {
+                            self.capture_checkpoint(Path::new(p), &call.name);
+                        }
+                    }
+                    let detail = Self::tool_progress_detail(&parsed_args);
+                    self.emit_progress(crate::i18n::fmt_running_tool(lang, &call.name, &detail));
                     match self.tools.execute(&call.name, &parsed_args).await {
                         Ok(res) => {
                             let action_label = if let Some(p) = parsed_args.get("path").and_then(|v| v.as_str()) {
@@ -607,10 +1004,11 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                 // Record tool response
                 session
                     .messages
-                    .push(ChatMessage::tool_response(call.id, tool_output));
+                    .push(ChatMessage::tool_response(call.id.clone(), tool_output));
                 if self.persist_session {
-            SessionStore::save(session)?;
-        }
+                    SessionStore::save(session)?;
+                }
+                idx += 1;
             }
         }
 
@@ -672,24 +1070,21 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                 }
             }
             "edit_file" => {
-                if let (Some(path_str), Some(target), Some(replacement)) = (
-                    parsed_args.get("path").and_then(|v| v.as_str()),
-                    parsed_args.get("target").and_then(|v| v.as_str()),
-                    parsed_args.get("replacement").and_then(|v| v.as_str()),
-                ) {
+                if let Some(path_str) = parsed_args.get("path").and_then(|v| v.as_str()) {
                     let path = Path::new(path_str);
                     let old_content = fs::read_to_string(path).unwrap_or_default();
-                    let new_content = old_content.replace(target, replacement);
-                    if old_content == new_content {
-                        return None;
+                    if let Ok((new_content, _)) = compute_edited_content(&old_content, parsed_args) {
+                        if old_content == new_content {
+                            return None;
+                        }
+                        let diff_lines = DiffViewer::build_diff_lines(path, &old_content, &new_content);
+                        return Some(ToolConfirmRequest {
+                            tool_name: tool_name.to_string(),
+                            target_path: Some(path_str.to_string()),
+                            summary: format!("Edit berkas '{}'", path_str),
+                            diff_lines,
+                        });
                     }
-                    let diff_lines = DiffViewer::build_diff_lines(path, &old_content, &new_content);
-                    return Some(ToolConfirmRequest {
-                        tool_name: tool_name.to_string(),
-                        target_path: Some(path_str.to_string()),
-                        summary: format!("Edit berkas '{}'", path_str),
-                        diff_lines,
-                    });
                 }
             }
             "run_command" => {

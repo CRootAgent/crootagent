@@ -6,6 +6,7 @@ use ratatui::{
     Frame,
 };
 
+use crate::i18n::{self, TextKey};
 use crate::session::SessionStore;
 
 use super::super::clipboard::truncate_text;
@@ -57,6 +58,7 @@ pub(crate) fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
         .split(folio_area);
 
     // 1A. Top Folio Bar (responsive width, never clips mid-char)
+    let lang = app.ui_lang();
     let cwd = TuiApp::cwd_name();
     let branch = TuiApp::git_branch().unwrap_or_else(|| "main".to_string());
     let perm = app.agent.effective_permission();
@@ -72,7 +74,8 @@ pub(crate) fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
     let left_loc = format!("~/{} ({})", cwd, branch);
     let max_model_w = (top_inner.width as usize / 3).max(14);
     let shown_model = truncate_text(&app.active_model, max_model_w);
-    let right_full_len = format!("{} · Izin: {} · {} ", app.mode.name(), perm.display_name(), shown_model)
+    let perm_word = i18n::tr(lang, TextKey::PermLabel);
+    let right_full_len = format!("{} · {}: {} · {} ", app.mode.name(), perm_word, perm.display_name(), shown_model)
         .chars()
         .count() as u16;
     let right_col_w = right_full_len.min(top_inner.width.saturating_sub(24));
@@ -94,7 +97,7 @@ pub(crate) fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
         Paragraph::new(Line::from(vec![
             Span::styled(format!("{} ", app.mode.name()), Style::default().fg(app.mode.color()).add_modifier(Modifier::BOLD)),
             Span::styled("· ", Style::default().fg(TEXT_DARK)),
-            Span::styled(format!("Izin: {} ", perm.display_name()), Style::default().fg(TEXT_MUTED)),
+            Span::styled(format!("{}: {} ", perm_word, perm.display_name()), Style::default().fg(TEXT_MUTED)),
             Span::styled("· ", Style::default().fg(TEXT_DARK)),
             Span::styled(format!("{} ", shown_model), Style::default().fg(TEXT_PRIMARY)),
         ]))
@@ -104,7 +107,10 @@ pub(crate) fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
 
     // 1B. Manuscript Folio Welcome Body
     let body_block = Block::default()
-        .title(Span::styled(" Lembar Kerja ", Style::default().fg(ACCENT_PURPLE).add_modifier(Modifier::BOLD)))
+        .title(Span::styled(
+            format!(" {} ", i18n::tr(lang, TextKey::WorkspaceTitle)),
+            Style::default().fg(ACCENT_PURPLE).add_modifier(Modifier::BOLD),
+        ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(BORDER_SUBTLE))
@@ -114,9 +120,9 @@ pub(crate) fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
 
     let key_ok = app.agent.config.has_configured_provider(&app.active_provider);
     let prov_status = if key_ok {
-        ("● Tersedia", COLOR_STUDY)
+        (i18n::tr(lang, TextKey::KeyAvailable), COLOR_STUDY)
     } else {
-        ("✖ API Key Belum Diset", ERROR_RED)
+        (i18n::tr(lang, TextKey::KeyMissing), ERROR_RED)
     };
     let div_len = (body_inner.width as usize).saturating_sub(4).clamp(16, 76);
 
@@ -124,7 +130,7 @@ pub(crate) fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
         Line::from(""),
         Line::from(vec![
             Span::styled("  LONTAR CLI ", Style::default().fg(HIGHLIGHT_PEACH).add_modifier(Modifier::BOLD)),
-            Span::styled(": Asisten Terminal, Riset Web & Grounding Dokumen", Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(format!(": {}", i18n::tr(lang, TextKey::Tagline)), Style::default().fg(TEXT_PRIMARY)),
         ]),
         Line::from(Span::styled(
             format!("  {}", "─".repeat(div_len)),
@@ -132,7 +138,7 @@ pub(crate) fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled("  Sesi Aktif    : ", Style::default().fg(TEXT_DIM)),
+            Span::styled(format!("  {:<15}: ", i18n::tr(lang, TextKey::ActiveSessionLabel)), Style::default().fg(TEXT_DIM)),
             Span::styled(
                 SessionStore::display_name(&app.session.name),
                 Style::default().fg(if SessionStore::is_unnamed_or_code(&app.session.name) {
@@ -143,25 +149,33 @@ pub(crate) fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
             ),
         ]),
         Line::from(vec![
-            Span::styled("  Model & API   : ", Style::default().fg(TEXT_DIM)),
+            Span::styled(format!("  {:<15}: ", i18n::tr(lang, TextKey::ModelApiLabel)), Style::default().fg(TEXT_DIM)),
             Span::styled(format!("{} [{}]  ", app.active_model, app.active_provider), Style::default().fg(TEXT_PRIMARY)),
             Span::styled(prov_status.0, Style::default().fg(prov_status.1)),
         ]),
         Line::from(vec![
-            Span::styled("  Mode & Izin   : ", Style::default().fg(TEXT_DIM)),
+            Span::styled(format!("  {:<15}: ", i18n::tr(lang, TextKey::ModePermLabel)), Style::default().fg(TEXT_DIM)),
             Span::styled(app.mode.name(), Style::default().fg(app.mode.color()).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("  |  Izin: {}", perm.display_name()), Style::default().fg(TEXT_MUTED)),
+            Span::styled(format!("  |  {}: {}", perm_word, perm.display_name()), Style::default().fg(TEXT_MUTED)),
         ]),
         Line::from(vec![
-            Span::styled("  Konteks & Web : ", Style::default().fg(TEXT_DIM)),
-            Span::styled(format!("{} dokumen", app.grounded_docs.len()), Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(format!("  {:<15}: ", i18n::tr(lang, TextKey::ContextWebLabel)), Style::default().fg(TEXT_DIM)),
+            Span::styled(format!("{} docs", app.grounded_docs.len()), Style::default().fg(TEXT_PRIMARY)),
             Span::styled(
-                format!("  |  Token: {}  |  Tools: 12 aktif (file, grep, find, shell, web, media)", app.session_usage.total_tokens),
+                format!(
+                    "  |  Tokens: {}  |  Lang: {} [{}]",
+                    app.session_usage.total_tokens,
+                    lang.native_name(),
+                    lang.code()
+                ),
                 Style::default().fg(TEXT_MUTED),
             ),
         ]),
         Line::from(""),
-        Line::from(Span::styled("  Perintah Cepat", Style::default().fg(ACCENT_PURPLE).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(
+            format!("  {}", i18n::tr(lang, TextKey::QuickCommandsLabel)),
+            Style::default().fg(ACCENT_PURPLE).add_modifier(Modifier::BOLD),
+        )),
         Line::from(vec![
             Span::styled("  • @<file>         ", Style::default().fg(HIGHLIGHT_PEACH)),
             Span::styled("Pilih & lampirkan kode/PDF ke prompt", Style::default().fg(TEXT_MUTED)),
@@ -180,7 +194,11 @@ pub(crate) fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("  • /context add    ", Style::default().fg(HIGHLIGHT_PEACH)),
-            Span::styled("Ingest dokumen PDF/Markdown ke memori NotebookLM", Style::default().fg(TEXT_MUTED)),
+            Span::styled("Ingest dokumen PDF/DOCX/Markdown ke memori NotebookLM", Style::default().fg(TEXT_MUTED)),
+        ]),
+        Line::from(vec![
+            Span::styled("  • /language       ", Style::default().fg(HIGHLIGHT_PEACH)),
+            Span::styled("Ubah bahasa antarmuka & respons AI (12 bahasa populer)", Style::default().fg(TEXT_MUTED)),
         ]),
     ];
     if !key_ok {

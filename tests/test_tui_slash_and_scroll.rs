@@ -514,3 +514,72 @@ fn test_recent_models_stay_above_all_groups_and_delete_model_and_connection() {
     // Active provider must fallback cleanly away from deleted huggingface
     assert_ne!(app.active_provider, "huggingface");
 }
+
+#[test]
+fn test_tui_export_import_keys() {
+    let session = make_in_memory_session("groq", "llama-3.3-70b-versatile");
+    let mut cfg = Config::default_without_env();
+    cfg.groq_api_key = Some("gsk-tui-sync".to_string());
+    cfg.default_provider = "groq".to_string();
+
+    let mut src_app = TuiApp::new(session.clone(), cfg, false).unwrap();
+    src_app.input = "/export".to_string();
+    let slash_names: Vec<&str> = src_app
+        .get_matching_slash_commands()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(slash_names.contains(&"/export-keys"));
+
+    src_app.input = "/im".to_string();
+    let imp_names: Vec<&str> = src_app
+        .get_matching_slash_commands()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(imp_names.contains(&"/import-keys"));
+
+    let bundle = src_app.export_keys_bundle("7890", None, false).unwrap();
+    assert!(bundle.starts_with("lontar1."));
+
+    let mut dst_app = TuiApp::new(session, Config::default_without_env(), false).unwrap();
+    let msg = dst_app
+        .import_keys_bundle_with_save(&bundle, "7890", false, false)
+        .unwrap();
+    assert!(!msg.contains("7890"));
+    assert_eq!(dst_app.agent.config.groq_api_key.as_deref(), Some("gsk-tui-sync"));
+    assert_eq!(dst_app.active_provider, "groq");
+}
+
+#[test]
+fn test_tui_language_slash_and_modal_switching() {
+    use lontar::i18n::UiLang;
+
+    let session = make_in_memory_session("groq", "llama-3.3-70b-versatile");
+    let mut cfg = Config::default_without_env();
+    cfg.groq_api_key = Some("gsk-lang-test".to_string());
+    cfg.default_provider = "groq".to_string();
+
+    let mut app = TuiApp::new(session, cfg, false).unwrap();
+    app.input = "/la".to_string();
+    let matches: Vec<&str> = app
+        .get_matching_slash_commands()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(matches.contains(&"/language"));
+
+    app.open_language_modal();
+    assert!(app.show_language_modal);
+
+    app.apply_language_selection(UiLang::Ja, false);
+    assert_eq!(app.ui_lang(), UiLang::Ja);
+    assert!(app.messages.iter().any(|m| m.text.contains("日本語")));
+
+    for cmd in ["/compact", "/undo", "/mcp"] {
+        app.input = cmd[..3].to_string();
+        let m: Vec<&str> = app.get_matching_slash_commands().into_iter().map(|s| s.name).collect();
+        assert!(m.contains(&cmd), "Missing slash command {} for prefix {}", cmd, app.input);
+    }
+    assert!(app.streaming_text.is_empty());
+}

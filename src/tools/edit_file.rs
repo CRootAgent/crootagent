@@ -2,10 +2,119 @@ use super::Tool;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use similar::{ChangeTag, TextDiff};
 use std::fs;
 use std::path::Path;
 
 pub struct EditFileTool;
+
+fn find_occurrence_lines(content: &str, target: &str) -> Vec<usize> {
+    content
+        .match_indices(target)
+        .map(|(byte_idx, _)| content[..byte_idx].bytes().filter(|&b| b == b'\n').count() + 1)
+        .collect()
+}
+
+fn apply_single_hunk(
+    content: &str,
+    target: &str,
+    replacement: &str,
+    replace_all: bool,
+    hunk_label: &str,
+) -> Result<(String, usize)> {
+    if target.is_empty() {
+        anyhow::bail!("{}: 'target' tidak boleh kosong.", hunk_label);
+    }
+    let lines = find_occurrence_lines(content, target);
+    if lines.is_empty() {
+        anyhow::bail!(
+            "{}: teks target tidak ditemukan. Pastikan whitespace & baris cocok persis.",
+            hunk_label
+        );
+    }
+    if !replace_all && lines.len() > 1 {
+        let joined: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        anyhow::bail!(
+            "{}: teks target muncul {} kali (baris {}). Tambahkan konteks sekitar agar unik, atau set 'replace_all': true.",
+            hunk_label,
+            lines.len(),
+            joined.join(", ")
+        );
+    }
+    let new_content = if replace_all {
+        content.replace(target, replacement)
+    } else {
+        content.replacen(target, replacement, 1)
+    };
+    Ok((new_content, lines.len()))
+}
+
+/// Apply one or multiple atomic hunks to `original` using the exact semantics of `EditFileTool`.
+pub fn compute_edited_content(original: &str, args: &Value) -> Result<(String, usize)> {
+    if let Some(edits_arr) = args.get("edits").and_then(|v| v.as_array()) {
+        if edits_arr.is_empty() {
+            anyhow::bail!("Array 'edits' tidak boleh kosong.");
+        }
+        let mut current = original.to_string();
+        let mut total_replacements = 0usize;
+        for (idx, item) in edits_arr.iter().enumerate() {
+            let target = item
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("edits[{}]: field 'target' wajib diisi", idx))?;
+            let replacement = item
+                .get("replacement")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("edits[{}]: field 'replacement' wajib diisi", idx))?;
+            let replace_all = item
+                .get("replace_all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (next, count) = apply_single_hunk(
+                &current,
+                target,
+                replacement,
+                replace_all,
+                &format!("edits[{}]", idx),
+            )?;
+            current = next;
+            total_replacements += count;
+        }
+        return Ok((current, total_replacements));
+    }
+
+    let target = args
+        .get("target")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Argumen 'target' (atau array 'edits') wajib diisi"))?;
+    let replacement = args
+        .get("replacement")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Argumen 'replacement' wajib diisi"))?;
+    let replace_all = args
+        .get("replace_all")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    apply_single_hunk(original, target, replacement, replace_all, "edit")
+}
+
+fn compact_diff_preview(old: &str, new: &str) -> String {
+    let diff = TextDiff::from_lines(old, new);
+    let mut lines = Vec::new();
+    for change in diff.iter_all_changes() {
+        let sign = match change.tag() {
+            ChangeTag::Delete => "-",
+            ChangeTag::Insert => "+",
+            ChangeTag::Equal => continue,
+        };
+        lines.push(format!("{}{}", sign, change.value().trim_end_matches('\n')));
+        if lines.len() >= 30 {
+            lines.push("... (diff dipotong)".to_string());
+            break;
+        }
+    }
+    lines.join("\n")
+}
 
 #[async_trait]
 impl Tool for EditFileTool {
@@ -14,7 +123,7 @@ impl Tool for EditFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Melakukan surgical edit pada file dengan mencari teks target yang persis (exact match) dan menggantinya dengan replacement."
+        "Melakukan surgical edit presisi pada file (1 hunk atau array multi-hunk atomik `edits`). Menolak target ambigu bila muncul >1 kali kecuali `replace_all: true`."
     }
 
     fn parameters(&self) -> Value {
@@ -27,14 +136,31 @@ impl Tool for EditFileTool {
                 },
                 "target": {
                     "type": "string",
-                    "description": "Teks persis yang ingin diganti (harus ada di dalam file)"
+                    "description": "Teks persis dan unik yang ingin diganti"
                 },
                 "replacement": {
                     "type": "string",
                     "description": "Teks pengganti baru"
+                },
+                "replace_all": {
+                    "type": "boolean",
+                    "description": "Ganti seluruh kemunculan target (opsional, default: false)"
+                },
+                "edits": {
+                    "type": "array",
+                    "description": "Daftar edit berurutan atomik [{target, replacement, replace_all?}]",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "target": { "type": "string" },
+                            "replacement": { "type": "string" },
+                            "replace_all": { "type": "boolean" }
+                        },
+                        "required": ["target", "replacement"]
+                    }
                 }
             },
-            "required": ["path", "target", "replacement"]
+            "required": ["path"]
         })
     }
 
@@ -48,16 +174,6 @@ impl Tool for EditFileTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("Argumen 'path' wajib diisi"))?;
 
-        let target = args
-            .get("target")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("Argumen 'target' wajib diisi"))?;
-
-        let replacement = args
-            .get("replacement")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("Argumen 'replacement' wajib diisi"))?;
-
         let path = Path::new(path_str);
         if !path.exists() {
             anyhow::bail!("File '{}' tidak ditemukan.", path_str);
@@ -66,22 +182,23 @@ impl Tool for EditFileTool {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Gagal membaca file '{}'", path_str))?;
 
-        if !content.contains(target) {
-            anyhow::bail!(
-                "Teks target tidak ditemukan di dalam '{}'. Pastikan whitespace dan karakter cocok persis.",
-                path_str
-            );
-        }
+        let (new_content, occurrences) = compute_edited_content(&content, args)
+            .with_context(|| format!("Gagal mengedit '{}'", path_str))?;
 
-        let occurrences = content.matches(target).count();
-        let new_content = content.replace(target, replacement);
-
-        fs::write(path, new_content)
+        fs::write(path, &new_content)
             .with_context(|| format!("Gagal menyimpan perubahan ke '{}'", path_str))?;
 
-        Ok(format!(
-            "Berhasil mengganti {} kemunculan target pada '{}'",
-            occurrences, path_str
-        ))
+        let preview = compact_diff_preview(&content, &new_content);
+        if preview.is_empty() {
+            Ok(format!(
+                "Berhasil mengganti {} kemunculan target pada '{}' (isi tidak berubah).",
+                occurrences, path_str
+            ))
+        } else {
+            Ok(format!(
+                "Berhasil mengganti {} kemunculan pada '{}':\n```diff\n{}\n```",
+                occurrences, path_str, preview
+            ))
+        }
     }
 }

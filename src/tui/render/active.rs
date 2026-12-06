@@ -6,6 +6,8 @@ use ratatui::{
     Frame,
 };
 
+use crate::agent::Agent;
+use crate::i18n::{self, TextKey};
 use crate::session::SessionStore;
 
 use super::super::clipboard::{format_all_messages_for_copy, truncate_text};
@@ -56,7 +58,8 @@ pub(crate) fn render_active_view(f: &mut Frame, app: &mut TuiApp, area: Rect) {
         ])
         .split(folio_area);
 
-    // 2A. Framed Top Folio Bar
+    // 2A. Framed Top Folio Bar (responsive width, never overlaps)
+    let lang = app.ui_lang();
     let cwd = TuiApp::cwd_name();
     let branch = TuiApp::git_branch().unwrap_or_else(|| "main".to_string());
     let perm = app.agent.effective_permission();
@@ -69,31 +72,51 @@ pub(crate) fn render_active_view(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     let header_inner = header_block.inner(chunks[0]);
     f.render_widget(header_block, chunks[0]);
 
+    let ctx_est = Agent::estimate_session_tokens(&app.session.messages);
+    let ctx_tag = if ctx_est >= 1000 {
+        format!(" ~{:.1}k ctx", ctx_est as f32 / 1000.0)
+    } else if ctx_est > 0 {
+        format!(" ~{} ctx", ctx_est)
+    } else {
+        String::new()
+    };
     let tok_label = if app.session_usage.total_tokens > 0 {
-        format!(" · {} tok", app.session_usage.total_tokens)
+        format!(" · {} tok{}", app.session_usage.total_tokens, ctx_tag)
+    } else if !ctx_tag.is_empty() {
+        format!(" ·{}", ctx_tag)
     } else {
         String::new()
     };
     let max_model_w = (header_inner.width as usize / 3).max(12);
-    let right_txt = format!(
+    let raw_right = format!(
         "{} [{}]{} ",
         truncate_text(&app.active_model, max_model_w),
         app.active_provider,
         tok_label
     );
-    let right_col_w = (right_txt.chars().count() as u16).min(header_inner.width.saturating_sub(20));
+    let max_right_cols = ((header_inner.width as usize) * 2 / 5).max(14);
+    let right_txt = truncate_text(&raw_right, max_right_cols);
+    let right_col_w = (right_txt.chars().count() as u16).min(header_inner.width.saturating_sub(24));
 
     let header_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(16), Constraint::Length(right_col_w)])
         .split(header_inner);
 
+    let mode_tag = format!("{} ", app.mode.name());
+    let perm_tag = format!("[{}]", perm.display_name());
+    let brand = " ✦ LONTAR ";
+    let sep = "· ";
+    let fixed_left_w = brand.chars().count() + sep.chars().count() + mode_tag.chars().count() + perm_tag.chars().count() + 1;
+    let avail_loc = (header_chunks[0].width as usize).saturating_sub(fixed_left_w).max(6);
+    let loc_txt = truncate_text(&format!("~/{} ({})", cwd, branch), avail_loc);
+
     let header_line = Line::from(vec![
-        Span::styled(" ✦ LONTAR ", Style::default().fg(HIGHLIGHT_PEACH).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("~/{} ({}) ", cwd, branch), Style::default().fg(TEXT_DIM)),
-        Span::styled("· ", Style::default().fg(TEXT_DARK)),
-        Span::styled(format!("{} ", app.mode.name()), Style::default().fg(app.mode.color()).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("[{}]", perm.display_name()), Style::default().fg(TEXT_MUTED)),
+        Span::styled(brand, Style::default().fg(HIGHLIGHT_PEACH).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{} ", loc_txt), Style::default().fg(TEXT_DIM)),
+        Span::styled(sep, Style::default().fg(TEXT_DARK)),
+        Span::styled(mode_tag, Style::default().fg(app.mode.color()).add_modifier(Modifier::BOLD)),
+        Span::styled(perm_tag, Style::default().fg(TEXT_MUTED)),
     ]);
 
     let right_header = Line::from(vec![Span::styled(right_txt, Style::default().fg(TEXT_MUTED))]);
@@ -101,9 +124,18 @@ pub(crate) fn render_active_view(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     f.render_widget(Paragraph::new(header_line), header_chunks[0]);
     f.render_widget(Paragraph::new(right_header).alignment(Alignment::Right), header_chunks[1]);
 
-    // 2B. Framed Conversation Canvas + Clickable [Salin Semua] Action Pill
+    // 2B. Framed Conversation Canvas + Clickable Copy-All Action Pill
     app.rendered_click_targets.clear();
-    let stream_title = format!(" Catatan Percakapan · Sesi: {} ", SessionStore::display_name(&app.session.name));
+    let pill = format!("[{}] ", i18n::tr(lang, TextKey::CopyAllLabel));
+    let pill_w = pill.chars().count() as u16;
+    let max_title_w = (chunks[1].width as usize).saturating_sub(pill_w as usize + 5).max(16);
+    let raw_stream_title = format!(
+        " {} · {}: {} ",
+        i18n::tr(lang, TextKey::ConversationTitle),
+        i18n::tr(lang, TextKey::SessionWord),
+        SessionStore::display_name(&app.session.name)
+    );
+    let stream_title = format!("{} ", truncate_text(raw_stream_title.trim_end(), max_title_w));
     let mut stream_block = Block::default()
         .title(Span::styled(stream_title, Style::default().fg(ACCENT_PURPLE).add_modifier(Modifier::BOLD)))
         .borders(Borders::ALL)
@@ -112,8 +144,6 @@ pub(crate) fn render_active_view(f: &mut Frame, app: &mut TuiApp, area: Rect) {
         .style(Style::default().bg(BG_CANVAS));
 
     if !app.messages.is_empty() && chunks[1].width > 36 {
-        let pill = "[Salin Semua] ";
-        let pill_w = pill.chars().count() as u16;
         let all_payload = format_all_messages_for_copy(&app.messages);
         if !all_payload.is_empty() {
             let pill_start = chunks[1].x + chunks[1].width.saturating_sub(pill_w + 1);
@@ -121,7 +151,7 @@ pub(crate) fn render_active_view(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 row: chunks[1].y,
                 start_col: pill_start,
                 end_col: pill_start + pill_w,
-                action: ClickAction::CopyText(all_payload, "Seluruh percakapan"),
+                action: ClickAction::CopyText(all_payload, "All messages"),
             });
             stream_block = stream_block.title_top(
                 Line::from(Span::styled(
@@ -354,12 +384,36 @@ pub(crate) fn render_chat_stream(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     }
 
     if app.is_loading {
+        let lang = app.ui_lang();
         let elapsed_secs = app
             .loading_started_at
             .map(|t| t.elapsed().as_secs_f32())
             .unwrap_or(0.0);
         let spinner_chars = ["◐", "◓", "◑", "◒"];
         let spin = spinner_chars[(app.spinner_frame / 2) % spinner_chars.len()];
+        let hist_limit = app
+            .progress_history
+            .len()
+            .saturating_sub(if app.progress_status.is_some() { 1 } else { 0 });
+        let hist_start = hist_limit.saturating_sub(3);
+        for step in &app.progress_history[hist_start..hist_limit] {
+            raw_rich_lines.push(vec![
+                RichSpan {
+                    text: "    ↳ ".to_string(),
+                    style: Style::default().fg(TEXT_DIM),
+                    action: None,
+                },
+                RichSpan {
+                    text: truncate_text(step, width.saturating_sub(8).max(16)),
+                    style: Style::default().fg(TEXT_MUTED),
+                    action: None,
+                },
+            ]);
+        }
+        let live_status = app
+            .progress_status
+            .as_deref()
+            .unwrap_or_else(|| i18n::tr(lang, TextKey::WorkingDefault));
         raw_rich_lines.push(vec![
             RichSpan {
                 text: "  ◆ Lontar ".to_string(),
@@ -367,11 +421,44 @@ pub(crate) fn render_chat_stream(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                 action: None,
             },
             RichSpan {
-                text: format!("{} sedang menyusun jawaban ({:.1}s)...", spin, elapsed_secs),
+                text: format!("{} {} ({:.1}s)", spin, live_status, elapsed_secs),
                 style: Style::default().fg(HIGHLIGHT_PEACH),
                 action: None,
             },
         ]);
+        if !app.streaming_reasoning.trim().is_empty() {
+            raw_rich_lines.push(vec![RichSpan {
+                text: "    ◇ Penalaran (live):".to_string(),
+                style: Style::default().fg(TEXT_DIM).add_modifier(Modifier::ITALIC),
+                action: None,
+            }]);
+            let max_w = width.saturating_sub(10).max(16);
+            let lines_vec: Vec<&str> = app.streaming_reasoning.trim().lines().collect();
+            let start = lines_vec.len().saturating_sub(6);
+            for r_line in &lines_vec[start..] {
+                for w in wrap_words(r_line, max_w) {
+                    raw_rich_lines.push(vec![
+                        RichSpan {
+                            text: "      │ ".to_string(),
+                            style: Style::default().fg(BORDER_SUBTLE),
+                            action: None,
+                        },
+                        RichSpan {
+                            text: w,
+                            style: Style::default().fg(TEXT_DIM),
+                            action: None,
+                        },
+                    ]);
+                }
+            }
+        }
+        if !app.streaming_text.trim().is_empty() {
+            raw_rich_lines.extend(render_assistant_markdown_rich(
+                &app.streaming_text,
+                app.mode.color(),
+                width,
+            ));
+        }
         raw_rich_lines.push(Vec::new());
     }
 

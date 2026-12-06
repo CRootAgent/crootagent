@@ -2,20 +2,72 @@ mod commands;
 
 use anyhow::Result;
 use clap::Parser;
+use std::io::{IsTerminal, Write};
 
-use lontar::cli::{Cli, Commands};
+use lontar::cli::{Cli, Commands, ConfigCommands};
 use lontar::config::Config;
+use lontar::i18n::UiLang;
+
+fn prompt_first_run_language_if_unset(config: &mut Config, skip_prompt: bool) {
+    if skip_prompt
+        || config.language.is_some()
+        || std::env::var_os("LONTAR_LANG").is_some()
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+    {
+        return;
+    }
+
+    println!("\nPilih bahasa Lontar / Choose Lontar language (ubah kapan saja via /language):");
+    let langs = UiLang::all();
+    for (idx, item) in langs.iter().enumerate() {
+        let default_note = if *item == UiLang::Id { " [Default]" } else { "" };
+        println!("  {:>2}. {:<24} [{}]{}", idx + 1, item.menu_label(), item.code(), default_note);
+    }
+    print!("Pilihan [1-{} atau kode, Enter = 1]: ", langs.len());
+    let _ = std::io::stdout().flush();
+
+    let mut input = String::new();
+    let chosen = if std::io::stdin().read_line(&mut input).is_ok() {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            UiLang::Id
+        } else if let Ok(num) = trimmed.parse::<usize>() {
+            if (1..=langs.len()).contains(&num) {
+                langs[num - 1]
+            } else {
+                UiLang::Id
+            }
+        } else {
+            UiLang::from_code(trimmed).unwrap_or(UiLang::Id)
+        }
+    } else {
+        UiLang::Id
+    };
+
+    let _ = config.set_value("language", chosen.code());
+    println!("✔ Bahasa disimpan: {} ({})\n", chosen.menu_label(), chosen.code());
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Some(Commands::Config(args)) = &cli.command {
+        let mut config = match &args.action {
+            Some(ConfigCommands::Export { .. }) | Some(ConfigCommands::Import { .. }) => {
+                Config::load_persisted().unwrap_or_else(|_| Config::default_without_env())
+            }
+            _ => Config::load().unwrap_or_else(|_| Config::default_without_env()),
+        };
+        commands::config::handle_config_command(args.action.clone(), &mut config)?;
+        return Ok(());
+    }
+
     let mut config = Config::load().unwrap_or_default();
 
     match &cli.command {
-        Some(Commands::Config(args)) => {
-            commands::config::handle_config_command(args.action.clone(), &mut config)?;
-            return Ok(());
-        }
+        Some(Commands::Config(_)) => unreachable!(),
         Some(Commands::Auth(args)) => {
             commands::auth::handle_auth_command(args.action.clone(), &mut config)?;
             return Ok(());
@@ -67,6 +119,7 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Some(Commands::Chat(args)) => {
+            prompt_first_run_language_if_unset(&mut config, cli.yes);
             if args.classic {
                 commands::repl::run_interactive_session(args.initial_prompt.clone(), &cli, &config)
                     .await?;
@@ -86,6 +139,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    prompt_first_run_language_if_unset(&mut config, cli.yes);
     let session = commands::get_or_create_session(&cli, &config)?;
     lontar::tui::run_tui_with_media(session, config.clone(), cli.yes, &cli.media).await?;
     Ok(())

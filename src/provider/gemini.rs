@@ -1,4 +1,7 @@
-use super::{format_attachment_summary, LlmProvider, ProviderResponse, TokenUsage};
+use super::{
+    format_attachment_summary, LlmProvider, ProviderResponse, SseLineReader, StreamDelta,
+    StreamDeltaCallback, TokenUsage,
+};
 use crate::media::{MediaEngine, INLINE_MEDIA_MAX_BYTES};
 use crate::session::{ChatMessage, MediaAttachment, ToolCall};
 use crate::tools::ToolDefinition;
@@ -230,27 +233,192 @@ impl GeminiProvider {
     }
 }
 
-#[async_trait]
-impl LlmProvider for GeminiProvider {
-    fn name(&self) -> &'static str {
-        "gemini"
+pub struct GeminiStreamAcc {
+    model: String,
+    text: String,
+    thought: String,
+    tool_calls: Vec<ToolCall>,
+    finish_reason: Option<String>,
+    usage: Option<TokenUsage>,
+}
+
+impl GeminiStreamAcc {
+    pub fn new(model: String) -> Self {
+        Self {
+            model,
+            text: String::new(),
+            thought: String::new(),
+            tool_calls: Vec::new(),
+            finish_reason: None,
+            usage: None,
+        }
     }
 
-    fn model(&self) -> &str {
-        &self.model
+    pub fn apply_sse_data(
+        &mut self,
+        data: &str,
+        on_delta: Option<&StreamDeltaCallback>,
+    ) -> Result<()> {
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(());
+        }
+        let val: Value = serde_json::from_str(trimmed)
+            .with_context(|| format!("Gagal parse frame SSE Gemini: {}", trimmed))?;
+        if let Some(err) = val.get("error") {
+            anyhow::bail!("Stream error Gemini: {}", err);
+        }
+        if let Some(u) = parse_gemini_usage(&val) {
+            self.usage = Some(u);
+        }
+        if let Some(candidate) = val.get("candidates").and_then(|c| c.get(0)) {
+            if let Some(fr) = candidate.get("finishReason").and_then(|v| v.as_str()) {
+                if !fr.is_empty() {
+                    self.finish_reason = Some(fr.to_string());
+                }
+            }
+            if let Some(parts) = candidate.pointer("/content/parts").and_then(|v| v.as_array()) {
+                for part in parts {
+                    let is_thought = part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                        if is_thought {
+                            self.thought.push_str(t);
+                            if let Some(cb) = on_delta {
+                                cb(StreamDelta::Reasoning(t.to_string()));
+                            }
+                        } else {
+                            self.text.push_str(t);
+                            if let Some(cb) = on_delta {
+                                cb(StreamDelta::Text(t.to_string()));
+                            }
+                        }
+                    }
+                    if let Some(fcall) = part.get("functionCall") {
+                        let name = fcall.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if !name.is_empty() {
+                            let args = fcall.get("args").unwrap_or(&json!({})).to_string();
+                            let id = format!("call_{}", &Uuid::new_v4().to_string()[..8]);
+                            self.tool_calls.push(ToolCall {
+                                id,
+                                name,
+                                arguments: args,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
-    async fn chat(
+    pub fn into_response(self) -> ProviderResponse {
+        let trimmed_text = self.text.trim().to_string();
+        let trimmed_thought = self.thought.trim().to_string();
+        ProviderResponse {
+            content: if trimmed_text.is_empty() { None } else { Some(trimmed_text) },
+            reasoning: if trimmed_thought.is_empty() { None } else { Some(trimmed_thought) },
+            tool_calls: if self.tool_calls.is_empty() { None } else { Some(self.tool_calls) },
+            model_name: format!("gemini:{}", self.model),
+            finish_reason: self.finish_reason,
+            usage: self.usage,
+            failover: None,
+        }
+    }
+}
+
+fn parse_gemini_usage(res_json: &Value) -> Option<TokenUsage> {
+    res_json.get("usageMetadata").and_then(|u| {
+        let prompt_tokens = u.get("promptTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
+        let completion_tokens = u.get("candidatesTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
+        let total_tokens = u
+            .get("totalTokenCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(prompt_tokens + completion_tokens);
+        if total_tokens == 0 {
+            None
+        } else {
+            Some(TokenUsage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+            })
+        }
+    })
+}
+
+pub fn parse_gemini_json_response(model: &str, res_json: &Value) -> Result<ProviderResponse> {
+    let candidate = res_json
+        .get("candidates")
+        .and_then(|c| c.get(0))
+        .ok_or_else(|| anyhow::anyhow!("Gemini tidak mengembalikan kandidat"))?;
+
+    let parts = candidate
+        .get("content")
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array());
+
+    let mut text_parts = Vec::new();
+    let mut thought_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+
+    if let Some(parts_arr) = parts {
+        for part in parts_arr {
+            let is_thought = part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                if is_thought {
+                    if !t.trim().is_empty() {
+                        thought_parts.push(t.trim().to_string());
+                    }
+                } else {
+                    text_parts.push(t.to_string());
+                }
+            }
+            if let Some(fcall) = part.get("functionCall") {
+                let name = fcall.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let args = fcall.get("args").unwrap_or(&json!({})).to_string();
+                let id = format!("call_{}", &Uuid::new_v4().to_string()[..8]);
+                tool_calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments: args,
+                });
+            }
+        }
+    }
+
+    let content = if !text_parts.is_empty() {
+        Some(text_parts.join("\n"))
+    } else {
+        None
+    };
+    let reasoning = if !thought_parts.is_empty() {
+        Some(thought_parts.join("\n\n"))
+    } else {
+        None
+    };
+
+    let finish_reason = candidate
+        .get("finishReason")
+        .and_then(|f| f.as_str())
+        .map(|s| s.to_string());
+
+    Ok(ProviderResponse {
+        content,
+        reasoning,
+        tool_calls: if !tool_calls.is_empty() { Some(tool_calls) } else { None },
+        model_name: format!("gemini:{}", model),
+        finish_reason,
+        usage: parse_gemini_usage(res_json),
+        failover: None,
+    })
+}
+
+impl GeminiProvider {
+    async fn build_request_body(
         &self,
         messages: &[ChatMessage],
         tools: &[ToolDefinition],
-    ) -> Result<ProviderResponse> {
-        let url = format!(
-            "{}/v1beta/models/{}:generateContent",
-            self.base_url.trim_end_matches('/'),
-            self.model
-        );
-
+    ) -> Result<Value> {
         let mut system_instruction = None;
         let mut contents = Vec::new();
         let mut call_id_to_name: HashMap<String, String> = HashMap::new();
@@ -370,6 +538,32 @@ impl LlmProvider for GeminiProvider {
             }]);
         }
 
+        Ok(body)
+    }
+}
+
+#[async_trait]
+impl LlmProvider for GeminiProvider {
+    fn name(&self) -> &'static str {
+        "gemini"
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    async fn chat(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+    ) -> Result<ProviderResponse> {
+        let url = format!(
+            "{}/v1beta/models/{}:generateContent",
+            self.base_url.trim_end_matches('/'),
+            self.model
+        );
+        let body = self.build_request_body(messages, tools).await?;
+
         let res = self
             .client
             .post(&url)
@@ -389,88 +583,75 @@ impl LlmProvider for GeminiProvider {
 
         let res_json: Value = serde_json::from_str(&res_text)
             .with_context(|| "Gagal parse respons JSON dari Gemini")?;
+        parse_gemini_json_response(&self.model, &res_json)
+    }
 
-        let candidate = res_json
-            .get("candidates")
-            .and_then(|c| c.get(0))
-            .ok_or_else(|| anyhow::anyhow!("Gemini tidak mengembalikan kandidat"))?;
+    async fn chat_stream(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        on_delta: Option<&StreamDeltaCallback>,
+    ) -> Result<ProviderResponse> {
+        let url = format!(
+            "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
+            self.base_url.trim_end_matches('/'),
+            self.model
+        );
+        let body = self.build_request_body(messages, tools).await?;
 
-        let parts = candidate
-            .get("content")
-            .and_then(|c| c.get("parts"))
-            .and_then(|p| p.as_array());
+        let mut res = self
+            .client
+            .post(&url)
+            .header("x-goog-api-key", &self.api_key)
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("Gagal memanggil API Google Gemini di {}: {}", self.base_url, e.without_url()))?;
 
-        let mut text_parts = Vec::new();
-        let mut thought_parts = Vec::new();
-        let mut tool_calls = Vec::new();
+        let status = res.status();
+        if !status.is_success() {
+            let res_text = res.text().await.unwrap_or_default();
+            anyhow::bail!("Error dari Google Gemini API (HTTP {}): {}", status, res_text);
+        }
 
-        if let Some(parts_arr) = parts {
-            for part in parts_arr {
-                let is_thought = part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
-                if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-                    if is_thought {
-                        if !t.trim().is_empty() {
-                            thought_parts.push(t.trim().to_string());
-                        }
-                    } else {
-                        text_parts.push(t.to_string());
-                    }
+        let is_sse = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_lowercase().contains("text/event-stream"))
+            .unwrap_or(false);
+
+        if !is_sse {
+            let res_text = res.text().await.unwrap_or_default();
+            let res_json: Value = serde_json::from_str(&res_text)
+                .with_context(|| "Gagal parse respons JSON dari Gemini")?;
+            let resp = parse_gemini_json_response(&self.model, &res_json)?;
+            if let Some(cb) = on_delta {
+                if let Some(ref r) = resp.reasoning {
+                    cb(StreamDelta::Reasoning(r.clone()));
                 }
-                if let Some(fcall) = part.get("functionCall") {
-                    let name = fcall.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let args = fcall.get("args").unwrap_or(&json!({})).to_string();
-                    let id = format!("call_{}", &Uuid::new_v4().to_string()[..8]);
-                    tool_calls.push(ToolCall {
-                        id,
-                        name,
-                        arguments: args,
-                    });
+                if let Some(ref c) = resp.content {
+                    cb(StreamDelta::Text(c.clone()));
+                }
+            }
+            return Ok(resp);
+        }
+
+        let mut reader = SseLineReader::default();
+        let mut acc = GeminiStreamAcc::new(self.model.clone());
+        while let Some(chunk) = res.chunk().await? {
+            for line in reader.push_bytes(&chunk) {
+                if let Some(data) = line.strip_prefix("data:") {
+                    acc.apply_sse_data(data, on_delta)?;
                 }
             }
         }
-
-        let content = if !text_parts.is_empty() {
-            Some(text_parts.join("\n"))
-        } else {
-            None
-        };
-        let reasoning = if !thought_parts.is_empty() {
-            Some(thought_parts.join("\n\n"))
-        } else {
-            None
-        };
-
-        let finish_reason = candidate
-            .get("finishReason")
-            .and_then(|f| f.as_str())
-            .map(|s| s.to_string());
-
-        let usage = res_json.get("usageMetadata").and_then(|u| {
-            let prompt_tokens = u.get("promptTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
-            let completion_tokens = u.get("candidatesTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
-            let total_tokens = u
-                .get("totalTokenCount")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(prompt_tokens + completion_tokens);
-            if total_tokens == 0 {
-                None
-            } else {
-                Some(TokenUsage {
-                    prompt_tokens,
-                    completion_tokens,
-                    total_tokens,
-                })
+        for line in reader.finish() {
+            if let Some(data) = line.strip_prefix("data:") {
+                acc.apply_sse_data(data, on_delta)?;
             }
-        });
-
-        Ok(ProviderResponse {
-            content,
-            reasoning,
-            tool_calls: if !tool_calls.is_empty() { Some(tool_calls) } else { None },
-            model_name: format!("gemini:{}", self.model),
-            finish_reason,
-            usage,
-            failover: None,
-        })
+        }
+        Ok(acc.into_response())
     }
 }

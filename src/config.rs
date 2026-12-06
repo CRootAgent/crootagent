@@ -106,6 +106,14 @@ impl SkillActivation {
     }
 }
 
+pub fn default_auto_compact() -> bool {
+    true
+}
+
+pub fn default_compact_threshold_tokens() -> usize {
+    28_000
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -113,7 +121,13 @@ pub struct Config {
     pub auto_confirm: bool,
     pub permission_mode: PermissionMode,
     pub max_iterations: usize,
+    #[serde(default = "default_auto_compact")]
+    pub auto_compact: bool,
+    #[serde(default = "default_compact_threshold_tokens")]
+    pub compact_threshold_tokens: usize,
+    pub sandbox_shell: bool,
     pub system_prompt: Option<String>,
+    pub language: Option<String>,
 
     // Groq (Free fast inference)
     pub groq_api_key: Option<String>,
@@ -180,6 +194,9 @@ pub struct Config {
 
     // Models explicitly removed by the user from the model selector
     pub hidden_models: Vec<RecentModelEntry>,
+
+    // External MCP servers (`stdio` JSON-RPC 2.0)
+    pub mcp_servers: std::collections::BTreeMap<String, crate::mcp::McpServerConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -219,7 +236,11 @@ impl Default for Config {
             auto_confirm: false,
             permission_mode: PermissionMode::Default,
             max_iterations: 25,
+            auto_compact: true,
+            compact_threshold_tokens: default_compact_threshold_tokens(),
+            sandbox_shell: std::env::var("LONTAR_SANDBOX").ok().as_deref() == Some("1"),
             system_prompt: None,
+            language: std::env::var("LONTAR_LANG").ok().filter(|s| crate::i18n::UiLang::from_code(s).is_some()),
 
             groq_api_key: std::env::var("GROQ_API_KEY").ok(),
             groq_base_url: std::env::var("GROQ_BASE_URL").ok(),
@@ -267,11 +288,158 @@ impl Default for Config {
             skill_modes: std::collections::HashMap::new(),
             recent_models: Vec::new(),
             hidden_models: Vec::new(),
+            mcp_servers: std::collections::BTreeMap::new(),
         }
     }
 }
 
 impl Config {
+    /// Clean configuration defaults without inspecting shell environment variables.
+    pub fn default_without_env() -> Self {
+        Self {
+            default_provider: "groq".to_string(),
+            auto_confirm: false,
+            permission_mode: PermissionMode::Default,
+            max_iterations: 25,
+            auto_compact: true,
+            compact_threshold_tokens: default_compact_threshold_tokens(),
+            sandbox_shell: false,
+            system_prompt: None,
+            language: None,
+
+            groq_api_key: None,
+            groq_base_url: None,
+            groq_model: "llama-3.3-70b-versatile".to_string(),
+
+            gemini_api_key: None,
+            gemini_base_url: None,
+            gemini_model: "gemini-3.5-flash-lite".to_string(),
+
+            openrouter_api_key: None,
+            openrouter_base_url: None,
+            openrouter_model: "meta-llama/llama-3.3-70b-instruct:free".to_string(),
+
+            deepseek_api_key: None,
+            deepseek_base_url: None,
+            deepseek_model: "deepseek-flash".to_string(),
+
+            github_token: None,
+            github_base_url: None,
+            github_model: "gpt-4o-mini".to_string(),
+
+            sambanova_api_key: None,
+            sambanova_base_url: None,
+            sambanova_model: "Meta-Llama-3.3-70B-Instruct".to_string(),
+
+            mistral_api_key: None,
+            mistral_base_url: None,
+            mistral_model: "mistral-nemo".to_string(),
+
+            ollama_base_url: Some("http://localhost:11434/v1".to_string()),
+            ollama_model: "llama3.2".to_string(),
+
+            openai_api_key: None,
+            openai_base_url: None,
+            openai_model: "gpt-4o-mini".to_string(),
+
+            anthropic_api_key: None,
+            anthropic_base_url: None,
+            anthropic_model: "claude-3-5-sonnet-20241022".to_string(),
+
+            exa_api_key: None,
+
+            custom_providers: std::collections::HashMap::new(),
+            synced_models: std::collections::HashMap::new(),
+            skill_modes: std::collections::HashMap::new(),
+            recent_models: Vec::new(),
+            hidden_models: Vec::new(),
+            mcp_servers: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn normalize_ollama_base_url(raw: &str) -> String {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return "http://localhost:11434/v1".to_string();
+        }
+        if trimmed.to_lowercase().ends_with("/v1") {
+            trimmed.to_string()
+        } else {
+            format!("{}/v1", trimmed)
+        }
+    }
+
+    fn parse_persisted_toml(content: &str) -> std::result::Result<Self, toml::de::Error> {
+        let table: toml::map::Map<String, toml::Value> = toml::from_str(content)?;
+        let mut parsed: Config = toml::from_str(content)?;
+        let no_env = Self::default_without_env();
+
+        if !table.contains_key("groq_api_key") {
+            parsed.groq_api_key = None;
+        }
+        if !table.contains_key("groq_base_url") {
+            parsed.groq_base_url = None;
+        }
+        if !table.contains_key("gemini_api_key") {
+            parsed.gemini_api_key = None;
+        }
+        if !table.contains_key("gemini_base_url") {
+            parsed.gemini_base_url = None;
+        }
+        if !table.contains_key("openrouter_api_key") {
+            parsed.openrouter_api_key = None;
+        }
+        if !table.contains_key("openrouter_base_url") {
+            parsed.openrouter_base_url = None;
+        }
+        if !table.contains_key("deepseek_api_key") {
+            parsed.deepseek_api_key = None;
+        }
+        if !table.contains_key("deepseek_base_url") {
+            parsed.deepseek_base_url = None;
+        }
+        if !table.contains_key("github_token") {
+            parsed.github_token = None;
+        }
+        if !table.contains_key("github_base_url") {
+            parsed.github_base_url = None;
+        }
+        if !table.contains_key("sambanova_api_key") {
+            parsed.sambanova_api_key = None;
+        }
+        if !table.contains_key("sambanova_base_url") {
+            parsed.sambanova_base_url = None;
+        }
+        if !table.contains_key("mistral_api_key") {
+            parsed.mistral_api_key = None;
+        }
+        if !table.contains_key("mistral_base_url") {
+            parsed.mistral_base_url = None;
+        }
+        if !table.contains_key("ollama_base_url") {
+            parsed.ollama_base_url = no_env.ollama_base_url;
+        }
+        if !table.contains_key("openai_api_key") {
+            parsed.openai_api_key = None;
+        }
+        if !table.contains_key("openai_base_url") {
+            parsed.openai_base_url = None;
+        }
+        if !table.contains_key("anthropic_api_key") {
+            parsed.anthropic_api_key = None;
+        }
+        if !table.contains_key("anthropic_base_url") {
+            parsed.anthropic_base_url = None;
+        }
+        if !table.contains_key("exa_api_key") {
+            parsed.exa_api_key = None;
+        }
+        if !table.contains_key("language") {
+            parsed.language = None;
+        }
+        Ok(parsed)
+    }
+
     pub fn config_dir() -> PathBuf {
         if let Ok(override_dir) = std::env::var("LONTAR_CONFIG_DIR") {
             if !override_dir.trim().is_empty() {
@@ -294,45 +462,49 @@ impl Config {
         Self::load_from(&Self::config_path())
     }
 
-    pub fn load_from(path: &std::path::Path) -> Result<Self> {
+    pub fn load_persisted() -> Result<Self> {
+        Self::load_persisted_from(&Self::config_path())
+    }
+
+    pub fn load_persisted_from(path: &std::path::Path) -> Result<Self> {
         let bak_path = path.with_extension("toml.bak");
-        let mut config = if path.exists() {
+        if path.exists() {
             let content = fs::read_to_string(path)
                 .with_context(|| format!("Gagal membaca config dari {:?}", path))?;
-            match toml::from_str::<Config>(&content) {
-                Ok(parsed) => parsed,
+            match Self::parse_persisted_toml(&content) {
+                Ok(parsed) => Ok(parsed),
                 Err(parse_err) => {
                     if bak_path.exists() {
                         if let Ok(bak_content) = fs::read_to_string(&bak_path) {
-                            if let Ok(bak_parsed) = toml::from_str::<Config>(&bak_content) {
+                            if let Ok(bak_parsed) = Self::parse_persisted_toml(&bak_content) {
                                 eprintln!(
                                     "⚠️ config.toml rusak ({}), memulihkan dari backup {:?}",
                                     parse_err, bak_path
                                 );
-                                bak_parsed
-                            } else {
-                                return Err(anyhow::Error::new(parse_err)
-                                    .context("Gagal parse format config.toml"));
+                                return Ok(bak_parsed);
                             }
-                        } else {
-                            return Err(anyhow::Error::new(parse_err)
-                                .context("Gagal parse format config.toml"));
                         }
-                    } else {
-                        return Err(anyhow::Error::new(parse_err)
-                            .context("Gagal parse format config.toml"));
                     }
+                    Err(anyhow::Error::new(parse_err).context("Gagal parse format config.toml"))
                 }
             }
         } else if bak_path.exists() {
             let bak_content = fs::read_to_string(&bak_path)
                 .with_context(|| format!("Gagal membaca backup config dari {:?}", bak_path))?;
-            let restored = toml::from_str::<Config>(&bak_content)
+            let restored = Self::parse_persisted_toml(&bak_content)
                 .with_context(|| "Gagal parse backup config.toml.bak")?;
             let _ = restored.save_to(path);
-            restored
+            Ok(restored)
         } else {
-            let def = Config::default();
+            Ok(Self::default_without_env())
+        }
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Result<Self> {
+        let mut config = if path.exists() || path.with_extension("toml.bak").exists() {
+            Self::load_persisted_from(path)?
+        } else {
+            let def = Self::default_without_env();
             let _ = def.save_to(path);
             def
         };
@@ -374,8 +546,20 @@ impl Config {
         if let Some(key) = env_non_empty("ANTHROPIC_API_KEY") {
             config.anthropic_api_key = Some(key);
         }
+        if let Some(lang) = env_non_empty("LONTAR_LANG") {
+            if let Some(parsed) = crate::i18n::UiLang::from_code(&lang) {
+                config.language = Some(parsed.code().to_string());
+            }
+        }
 
         Ok(config)
+    }
+
+    pub fn effective_language(&self) -> crate::i18n::UiLang {
+        self.language
+            .as_deref()
+            .and_then(crate::i18n::UiLang::from_code)
+            .unwrap_or(crate::i18n::UiLang::Id)
     }
 
     /// Normalize provider aliases into a single canonical ID.
@@ -613,12 +797,22 @@ impl Config {
         let tmp_path = path.with_extension("toml.tmp");
         fs::write(&tmp_path, &toml_str)
             .with_context(|| format!("Gagal menulis file sementara config ke {:?}", tmp_path))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
         fs::rename(&tmp_path, path)
             .with_context(|| format!("Gagal menyimpan file config ke {:?}", path))?;
         // Keep backup whenever user has any saved API key or custom provider
         if self.first_configured_provider().is_some() {
             let bak_path = path.with_extension("toml.bak");
             let _ = fs::write(&bak_path, &toml_str);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&bak_path, fs::Permissions::from_mode(0o600));
+            }
         }
         Ok(())
     }
@@ -849,6 +1043,30 @@ impl Config {
                 self.auto_confirm = parsed == PermissionMode::Turbo;
             }
             "max_iterations" => self.max_iterations = trimmed.parse().unwrap_or(25),
+            "auto_compact" => {
+                self.auto_compact = matches!(trimmed.to_lowercase().as_str(), "true" | "1" | "on" | "yes");
+            }
+            "compact_threshold_tokens" => {
+                if let Ok(n) = trimmed.parse::<usize>() {
+                    self.compact_threshold_tokens = n.max(2000);
+                }
+            }
+            "sandbox_shell" => {
+                self.sandbox_shell = matches!(trimmed.to_lowercase().as_str(), "true" | "1" | "on" | "yes");
+            }
+            "language" | "lang" | "bahasa" => {
+                if trimmed.is_empty() {
+                    self.language = None;
+                } else {
+                    let parsed = crate::i18n::UiLang::from_code(trimmed).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Bahasa '{}' tidak valid. Pilihan: id, en, zh, es, hi, ar, pt, ru, ja, fr, de, ko.",
+                            trimmed
+                        )
+                    })?;
+                    self.language = Some(parsed.code().to_string());
+                }
+            }
 
             "groq_api_key" => self.groq_api_key = opt_val(),
             "groq_model" => self.groq_model = trimmed.to_string(),

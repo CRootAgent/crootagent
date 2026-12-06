@@ -342,7 +342,7 @@ impl MediaEngine {
                     )),
                     Line::from(Span::styled(
                         format!("  Durasi: {} · Codec: {} · {}", dur, codec, format_bytes(meta.size_bytes)),
-                        Style::default().fg(Color::Rgb(190, 178, 162)),
+                        Style::default().fg(Color::Rgb(154, 160, 172)),
                     )),
                 ])
             }
@@ -594,7 +594,7 @@ fn image_to_halfblock_lines(
                 let bot = rgba.get_pixel(x, y + 1);
                 Color::Rgb(bot[0], bot[1], bot[2])
             } else {
-                Color::Rgb(24, 20, 17)
+                Color::Rgb(24, 26, 31)
             };
             spans.push(Span::styled(
                 "▀",

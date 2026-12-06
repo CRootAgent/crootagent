@@ -4,19 +4,24 @@ use std::time::Instant;
 
 use crate::agent::{Agent, ToolConfirmRequest};
 use crate::config::{Config, SkillActivation};
-use crate::provider::{FailoverInfo, TokenUsage};
+use crate::provider::{FailoverInfo, StreamDelta, TokenUsage};
 use crate::session::{MediaAttachment, Session};
 use crate::skills;
-use crate::tools::{MediaGenerateTool, MediaProcessTool, Tool};
+use crate::tools::{MediaGenerateTool, MediaProcessTool, Tool, ToolRegistry};
 
 use super::state::{ChatMessageItem, QueuedPrompt, TuiApp};
 use super::{mode_color_by_name, mode_name_normalized};
 
 pub enum BgTaskOutput {
+    Progress(String),
+    StreamDelta { is_reasoning: bool, chunk: String },
+    StreamReset,
     Chat { reply: String, reasoning: Option<String>, usage: Option<TokenUsage>, session: Session, failover: Option<FailoverInfo> },
     StudyGuide { reply: String, reasoning: Option<String>, usage: Option<TokenUsage>, session: Session, out_path: &'static str, failover: Option<FailoverInfo> },
     Prd { reply: String, reasoning: Option<String>, usage: Option<TokenUsage>, session: Session, out_path: &'static str, failover: Option<FailoverInfo> },
     Tasklist { reply: String, reasoning: Option<String>, usage: Option<TokenUsage>, session: Session, out_path: &'static str, failover: Option<FailoverInfo> },
+    CompactDone { session: Session, message: String },
+    McpSynced { message: String, tools: ToolRegistry },
     FetchedModels { provider: String, models: Vec<String> },
     SkillInstalled { source: String, outcomes: Vec<skills::SkillInstallOutcome>, skill_modes: std::collections::HashMap<String, SkillActivation> },
     MediaAction { summary: String, generated_path: Option<String> },
@@ -63,7 +68,35 @@ pub(crate) fn spawn_agent_task_with_media(
         })
     }));
 
+    let prog_tx = tx.clone();
+    agent.progress_handler = Some(Arc::new(move |status| {
+        let _ = prog_tx.try_send(BgTaskOutput::Progress(status));
+    }));
+    let stream_tx = tx.clone();
+    agent.stream_handler = Some(Arc::new(move |delta| {
+        let msg = match delta {
+            StreamDelta::Reset => BgTaskOutput::StreamReset,
+            StreamDelta::Text(chunk) => BgTaskOutput::StreamDelta {
+                is_reasoning: false,
+                chunk,
+            },
+            StreamDelta::Reasoning(chunk) => BgTaskOutput::StreamDelta {
+                is_reasoning: true,
+                chunk,
+            },
+        };
+        let _ = stream_tx.try_send(msg);
+    }));
+    let active_prov = agent.provider.active_provider_name().to_string();
+    let active_mdl = agent.provider.model().to_string();
+    agent.update_provider(&active_prov, Some(&active_mdl));
+
     tokio::spawn(async move {
+        if !agent.config.mcp_servers.is_empty()
+            && !agent.tools.definitions().iter().any(|t| t.name.starts_with("mcp__"))
+        {
+            agent.sync_mcp_tools().await;
+        }
         match agent.step_with_attachments(&mut sess, &prompt, attachments, &mode).await {
             Ok(outcome) => {
                 if let Some(path) = artifact_path {
@@ -274,6 +307,10 @@ pub(crate) fn start_prompt_task_with_media(
     app.scroll_to_bottom();
     app.is_loading = true;
     app.loading_started_at = Some(Instant::now());
+    app.progress_status = None;
+    app.progress_history.clear();
+    app.streaming_text.clear();
+    app.streaming_reasoning.clear();
     app.interrupt_armed = false;
     app.armed_time = None;
     spawn_agent_task_with_media(
@@ -285,4 +322,83 @@ pub(crate) fn start_prompt_task_with_media(
         item.mode,
         item.artifact_path,
     )
+}
+
+pub(crate) fn spawn_compact_task(
+    tx: tokio::sync::mpsc::Sender<BgTaskOutput>,
+    app: &mut TuiApp,
+) -> tokio::task::JoinHandle<()> {
+    app.is_loading = true;
+    app.loading_started_at = Some(Instant::now());
+    app.progress_status = Some("Meringkas konteks sesi...".to_string());
+    app.progress_history.clear();
+    app.streaming_text.clear();
+    app.streaming_reasoning.clear();
+    let agent = app.agent.clone();
+    let mut sess = app.session.clone();
+    tokio::spawn(async move {
+        match agent.compact_session(&mut sess, 6).await {
+            Ok(outcome) => {
+                let mode_tag = if outcome.used_llm_summary { "ringkasan AI" } else { "ekstraktif lokal" };
+                let message = format!(
+                    "✔ Konteks dikompak ({}): {} pesan diringkas (~{} -> ~{} tok).\n{}",
+                    mode_tag,
+                    outcome.removed_messages,
+                    outcome.before_tokens,
+                    outcome.after_tokens,
+                    outcome.summary_preview
+                );
+                let _ = tx.send(BgTaskOutput::CompactDone { session: sess, message }).await;
+            }
+            Err(e) => {
+                let _ = tx.send(BgTaskOutput::Error(format!("{:#}", e))).await;
+            }
+        }
+    })
+}
+
+pub(crate) fn spawn_mcp_sync_task(
+    tx: tokio::sync::mpsc::Sender<BgTaskOutput>,
+    app: &mut TuiApp,
+) -> tokio::task::JoinHandle<()> {
+    app.is_loading = true;
+    app.loading_started_at = Some(Instant::now());
+    app.progress_status = Some("Memeriksa server MCP stdio...".to_string());
+    app.progress_history.clear();
+    app.streaming_text.clear();
+    app.streaming_reasoning.clear();
+    let mut agent = app.agent.clone();
+    tokio::spawn(async move {
+        if agent.config.mcp_servers.is_empty() {
+            let msg = "Belum ada MCP server di `config.toml`.\nTambahkan bagian berikut lalu jalankan `/mcp`:\n```toml\n[mcp_servers.filesystem]\ncommand = \"npx\"\nargs = [\"-y\", \"@modelcontextprotocol/server-filesystem\", \".\"]\n```".to_string();
+            let _ = tx
+                .send(BgTaskOutput::McpSynced {
+                    message: msg,
+                    tools: agent.tools,
+                })
+                .await;
+            return;
+        }
+        let statuses = agent.sync_mcp_tools().await;
+        let mut lines = vec![format!("### Status MCP Server ({})", statuses.len())];
+        for s in statuses {
+            if !s.enabled {
+                lines.push(format!("- **{}**: [disabled]", s.name));
+            } else if s.connected {
+                lines.push(format!("- **{}**: ✔ terhubung ({} tools)", s.name, s.tool_count));
+            } else {
+                lines.push(format!(
+                    "- **{}**: ✖ gagal ({})",
+                    s.name,
+                    s.error.unwrap_or_else(|| "unknown error".to_string())
+                ));
+            }
+        }
+        let _ = tx
+            .send(BgTaskOutput::McpSynced {
+                message: lines.join("\n"),
+                tools: agent.tools,
+            })
+            .await;
+    })
 }

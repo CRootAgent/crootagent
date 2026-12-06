@@ -9,6 +9,7 @@ use std::path::Path;
 
 use crate::config::{PermissionMode, SkillActivation};
 use crate::diff::DiffLineKind;
+use crate::i18n::{self, TextKey, UiLang};
 use crate::router::SUPPORTED_PROVIDERS;
 use crate::session::SessionStore;
 
@@ -1292,8 +1293,129 @@ pub(crate) fn render_skills_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
             Span::styled("jalankan `/<skill>`   ", Style::default().fg(TEXT_DIM)),
             Span::styled("i ", Style::default().fg(TEXT_PRIMARY)),
             Span::styled("install   ", Style::default().fg(TEXT_DIM)),
-            Span::styled("del ", Style::default().fg(ERROR_RED)),
-            Span::styled("hapus", Style::default().fg(TEXT_DIM)),
+        Span::styled("del ", Style::default().fg(ERROR_RED)),
+        Span::styled("hapus", Style::default().fg(TEXT_DIM)),
+    ])),
+    chunks[3],
+    );
+}
+
+pub(crate) fn render_language_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
+    let lang = app.ui_lang();
+    let modal_w = 64.min(area.width.saturating_sub(4)).max(38);
+    let modal_h = 20.min(area.height.saturating_sub(2)).max(12);
+    let x = (area.width.saturating_sub(modal_w)) / 2;
+    let y = (area.height.saturating_sub(modal_h)) / 2;
+    let modal_area = Rect::new(x, y, modal_w, modal_h);
+
+    f.render_widget(Clear, modal_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(HIGHLIGHT_PEACH))
+        .style(Style::default().bg(BG_MODAL));
+    let inner = block.inner(modal_area);
+    f.render_widget(block, modal_area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(6),
+            Constraint::Length(1),
+        ])
+        .margin(1)
+        .split(inner);
+
+    let header_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(20), Constraint::Length(6)])
+        .split(chunks[0]);
+
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            i18n::tr(lang, TextKey::LanguageModalTitle),
+            Style::default().fg(TEXT_PRIMARY).add_modifier(Modifier::BOLD),
+        ))),
+        header_chunks[0],
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled("esc", Style::default().fg(TEXT_DIM))))
+            .alignment(Alignment::Right),
+        header_chunks[1],
+    );
+
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_text(i18n::tr(lang, TextKey::LanguageModalSubtitle), chunks[1].width as usize),
+            Style::default().fg(TEXT_MUTED),
+        ))),
+        chunks[1],
+    );
+
+    let all_langs = UiLang::all();
+    let visible_n = (chunks[2].height as usize).max(1);
+    let start_idx = if app.selected_language_index >= visible_n {
+        app.selected_language_index + 1 - visible_n
+    } else {
+        0
+    };
+    let end_idx = (start_idx + visible_n).min(all_langs.len());
+    let row_w = chunks[2].width as usize;
+
+    let mut items = Vec::new();
+    for (idx, item) in all_langs.iter().enumerate().skip(start_idx).take(end_idx - start_idx) {
+        let is_selected = idx == app.selected_language_index;
+        let is_active = *item == lang;
+        let num = format!("{:>2}.", idx + 1);
+        let code_tag = format!("[{}]", item.code());
+        let active_tag = if is_active { "  ✔" } else { "" };
+
+        if is_selected {
+            let row = format!(
+                " {} {:<28} {:<5}{} ",
+                num,
+                item.menu_label(),
+                code_tag,
+                active_tag
+            );
+            items.push(ListItem::new(Line::from(Span::styled(
+                truncate_text(&row, row_w),
+                Style::default()
+                    .bg(HIGHLIGHT_PEACH)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            ))));
+        } else {
+            let mut spans = vec![
+                Span::styled(format!(" {} ", num), Style::default().fg(TEXT_DIM)),
+                Span::styled(
+                    format!("{:<28} ", item.menu_label()),
+                    Style::default().fg(TEXT_PRIMARY).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(code_tag, Style::default().fg(TEXT_MUTED)),
+            ];
+            if is_active {
+                spans.push(Span::styled(
+                    "   ✔ Active",
+                    Style::default().fg(COLOR_STUDY).add_modifier(Modifier::BOLD),
+                ));
+            }
+            items.push(ListItem::new(Line::from(spans)));
+        }
+    }
+
+    f.render_widget(List::new(items), chunks[2]);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("↑/↓ ", Style::default().fg(HIGHLIGHT_PEACH).add_modifier(Modifier::BOLD)),
+            Span::styled("select  ", Style::default().fg(TEXT_DIM)),
+            Span::styled("enter ", Style::default().fg(COLOR_STUDY).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{}  ", i18n::tr(lang, TextKey::LanguageFooterSave)), Style::default().fg(TEXT_DIM)),
+            Span::styled("esc ", Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(i18n::tr(lang, TextKey::LanguageFooterClose), Style::default().fg(TEXT_DIM)),
         ])),
         chunks[3],
     );

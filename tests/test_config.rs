@@ -179,3 +179,138 @@ fn test_config_backup_and_corrupt_recovery() {
     std::fs::write(&cfg_file, "broken = [unclosed").unwrap();
     assert!(Config::load_from(&cfg_file).is_err());
 }
+
+#[test]
+fn test_load_persisted_excludes_shell_env_and_normalizes_ollama() {
+    let dir = tempdir().expect("tempdir failed");
+    let cfg_path = dir.path().join("config.toml");
+
+    // Empty/minimal TOML saved on disk with zero keys
+    std::fs::write(&cfg_path, "default_provider = \"groq\"\n").unwrap();
+
+    // Even if shell env sets SAMBANOVA_API_KEY, persisted-only loader must NOT pull it in
+    std::env::set_var("SAMBANOVA_API_KEY", "samba-shell-secret-only");
+    let persisted = Config::load_persisted_from(&cfg_path).unwrap();
+    let fresh_path = dir.path().join("fresh_config.toml");
+    let loaded_fresh = Config::load_from(&fresh_path).unwrap();
+    let fresh_persisted = Config::load_persisted_from(&fresh_path).unwrap();
+    std::env::remove_var("SAMBANOVA_API_KEY");
+
+    assert_eq!(persisted.sambanova_api_key, None);
+    assert_eq!(
+        loaded_fresh.sambanova_api_key.as_deref(),
+        Some("samba-shell-secret-only")
+    );
+    assert_eq!(fresh_persisted.sambanova_api_key, None);
+    assert_eq!(
+        Config::normalize_ollama_base_url("http://localhost:11434/"),
+        "http://localhost:11434/v1"
+    );
+    assert_eq!(
+        Config::normalize_ollama_base_url("http://localhost:11434/v1/"),
+        "http://localhost:11434/v1"
+    );
+}
+
+#[test]
+fn test_cli_export_import_file_and_string() {
+    let dir = tempdir().expect("tempdir failed");
+    let src_cfg_path = dir.path().join("src_config.toml");
+    let dst_cfg_path = dir.path().join("dst_config.toml");
+    let bundle_file = dir.path().join("keys.lontar");
+
+    let mut src_cfg = Config::default_without_env();
+    src_cfg.groq_api_key = Some("gsk-from-cli".into());
+    src_cfg.set_custom_provider_in_memory(
+        "bytez",
+        "https://api.bytez.com/models/v2/openai/v1",
+        Some("btz-123"),
+        "Qwen/Qwen3-4B",
+    );
+    src_cfg.default_provider = "bytez".into();
+    src_cfg.save_to(&src_cfg_path).unwrap();
+
+    std::fs::write(&dst_cfg_path, "default_provider = \"groq\"\n").unwrap();
+    std::env::set_var("MISTRAL_API_KEY", "shell-mistral-should-not-export");
+
+    let exported = lontar::sync::export_bundle_from_persisted_path(&src_cfg_path, "4321", "cli").unwrap();
+    std::fs::write(&bundle_file, format!("\n  {}\n", exported)).unwrap();
+
+    // Verify shell env key was not leaked into exported bundle
+    let decoded = lontar::sync::decode_bundle_to_payload(&exported, "4321").unwrap();
+    assert_eq!(decoded.providers.get("mistral").unwrap().api_key, None);
+
+    // Import from .lontar file path cleanly into dst_cfg_path
+    let summary = lontar::sync::import_bundle_source_to_path(
+        bundle_file.to_str().unwrap(),
+        "4321",
+        &dst_cfg_path,
+        false,
+    )
+    .unwrap();
+    std::env::remove_var("MISTRAL_API_KEY");
+
+    assert_eq!(summary.default_provider, "bytez");
+    let reloaded = Config::load_persisted_from(&dst_cfg_path).unwrap();
+    assert_eq!(reloaded.groq_api_key.as_deref(), Some("gsk-from-cli"));
+    assert_eq!(reloaded.mistral_api_key, None);
+    assert!(reloaded.has_configured_provider("bytez"));
+    assert!(dst_cfg_path.with_extension("toml.bak").exists());
+}
+
+#[test]
+fn test_language_selection_and_system_prompt_directive() {
+    use lontar::agent::Agent;
+    use lontar::i18n::UiLang;
+
+    assert_eq!(UiLang::all().len(), 12);
+    let mut cfg = Config::default_without_env();
+    assert_eq!(cfg.effective_language(), UiLang::Id);
+
+    cfg.set_value_in_memory("language", "en").unwrap();
+    assert_eq!(cfg.effective_language(), UiLang::En);
+    let en_prompt = Agent::system_prompt_for_config(&cfg);
+    assert!(en_prompt.contains("Reply in English"));
+
+    cfg.set_value_in_memory("bahasa", "japanese").unwrap();
+    assert_eq!(cfg.effective_language(), UiLang::Ja);
+    let ja_prompt = Agent::system_prompt_for_config(&cfg);
+    assert!(ja_prompt.contains("日本語で回答"));
+}
+
+#[test]
+fn test_config_mcp_compaction_and_unix_permissions() {
+    use lontar::mcp::McpServerConfig;
+
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+
+    let mut cfg = Config::default_without_env();
+    cfg.groq_api_key = Some("gsk-secret-perm".into());
+    cfg.set_value_in_memory("auto_compact", "false").unwrap();
+    cfg.set_value_in_memory("compact_threshold_tokens", "45000").unwrap();
+    cfg.set_value_in_memory("sandbox_shell", "true").unwrap();
+    cfg.mcp_servers.insert(
+        "github".into(),
+        McpServerConfig {
+            command: "npx".into(),
+            args: vec!["-y".into(), "server-github".into()],
+            env: Default::default(),
+            enabled: true,
+        },
+    );
+    cfg.save_to(&cfg_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let reloaded = Config::load_persisted_from(&cfg_path).unwrap();
+    assert!(!reloaded.auto_compact);
+    assert_eq!(reloaded.compact_threshold_tokens, 45_000);
+    assert!(reloaded.sandbox_shell);
+    assert_eq!(reloaded.mcp_servers.get("github").unwrap().command, "npx");
+}

@@ -151,6 +151,148 @@ pub struct TokenUsage {
     pub total_tokens: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamDelta {
+    Reset,
+    Text(String),
+    Reasoning(String),
+}
+
+pub type StreamDeltaCallback = Arc<dyn Fn(StreamDelta) + Send + Sync>;
+
+/// Incremental line reader for SSE (`text/event-stream`) frames split across byte chunks.
+#[derive(Default)]
+pub struct SseLineReader {
+    buf: Vec<u8>,
+}
+
+impl SseLineReader {
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(bytes);
+        let mut lines = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes)
+                .trim_end_matches(&['\r', '\n'][..])
+                .to_string();
+            lines.push(line);
+        }
+        lines
+    }
+
+    pub fn finish(mut self) -> Vec<String> {
+        if self.buf.is_empty() {
+            return Vec::new();
+        }
+        let line = String::from_utf8_lossy(&self.buf)
+            .trim_end_matches(&['\r', '\n'][..])
+            .to_string();
+        self.buf.clear();
+        if line.is_empty() {
+            Vec::new()
+        } else {
+            vec![line]
+        }
+    }
+}
+
+/// Streaming `<think>...</think>` splitter that buffers partial tag prefixes across token chunks.
+#[derive(Default)]
+pub struct ThinkStreamFilter {
+    in_think: bool,
+    pending: String,
+    pub reasoning: String,
+    pub visible: String,
+}
+
+impl ThinkStreamFilter {
+    fn hold_partial_suffix(buf: &mut String, tag: &str) -> String {
+        let mut hold_len = 0usize;
+        let max_check = buf.len().min(tag.len().saturating_sub(1));
+        for len in (1..=max_check).rev() {
+            if buf.is_char_boundary(buf.len() - len) {
+                let tail = &buf[buf.len() - len..];
+                if tag.starts_with(tail) {
+                    hold_len = len;
+                    break;
+                }
+            }
+        }
+        let split_at = buf.len() - hold_len;
+        let emit = buf[..split_at].to_string();
+        *buf = buf[split_at..].to_string();
+        emit
+    }
+
+    pub fn push_chunk(&mut self, chunk: &str, on_delta: Option<&StreamDeltaCallback>) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.pending.push_str(chunk);
+        loop {
+            if self.in_think {
+                if let Some(end_idx) = self.pending.find("</think>") {
+                    let thought = self.pending[..end_idx].to_string();
+                    if !thought.is_empty() {
+                        self.reasoning.push_str(&thought);
+                        if let Some(cb) = on_delta {
+                            cb(StreamDelta::Reasoning(thought));
+                        }
+                    }
+                    self.pending.drain(..end_idx + "</think>".len());
+                    self.in_think = false;
+                } else {
+                    let ready = Self::hold_partial_suffix(&mut self.pending, "</think>");
+                    if !ready.is_empty() {
+                        self.reasoning.push_str(&ready);
+                        if let Some(cb) = on_delta {
+                            cb(StreamDelta::Reasoning(ready));
+                        }
+                    }
+                    break;
+                }
+            } else if let Some(start_idx) = self.pending.find("<think>") {
+                let vis = self.pending[..start_idx].to_string();
+                if !vis.is_empty() {
+                    self.visible.push_str(&vis);
+                    if let Some(cb) = on_delta {
+                        cb(StreamDelta::Text(vis));
+                    }
+                }
+                self.pending.drain(..start_idx + "<think>".len());
+                self.in_think = true;
+            } else {
+                let ready = Self::hold_partial_suffix(&mut self.pending, "<think>");
+                if !ready.is_empty() {
+                    self.visible.push_str(&ready);
+                    if let Some(cb) = on_delta {
+                        cb(StreamDelta::Text(ready));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    pub fn finish(&mut self, on_delta: Option<&StreamDeltaCallback>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let rem = std::mem::take(&mut self.pending);
+        if self.in_think {
+            self.reasoning.push_str(&rem);
+            if let Some(cb) = on_delta {
+                cb(StreamDelta::Reasoning(rem));
+            }
+        } else {
+            self.visible.push_str(&rem);
+            if let Some(cb) = on_delta {
+                cb(StreamDelta::Text(rem));
+            }
+        }
+    }
+}
+
 /// Separate `<think>...</think>` blocks returned inside `content` into structured `reasoning`.
 pub fn split_think_blocks(raw: &str) -> (Option<String>, String) {
     let mut current = raw;
@@ -283,12 +425,37 @@ fn intern_provider_name(name: &str) -> &'static str {
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     fn name(&self) -> &'static str;
+    fn active_provider_name(&self) -> &str {
+        self.name()
+    }
     fn model(&self) -> &str;
     async fn chat(
         &self,
         messages: &[ChatMessage],
         tools: &[ToolDefinition],
     ) -> Result<ProviderResponse>;
+
+    async fn chat_stream(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        on_delta: Option<&StreamDeltaCallback>,
+    ) -> Result<ProviderResponse> {
+        let resp = self.chat(messages, tools).await?;
+        if let Some(cb) = on_delta {
+            if let Some(ref r) = resp.reasoning {
+                if !r.trim().is_empty() {
+                    cb(StreamDelta::Reasoning(r.clone()));
+                }
+            }
+            if let Some(ref c) = resp.content {
+                if !c.trim().is_empty() {
+                    cb(StreamDelta::Text(c.clone()));
+                }
+            }
+        }
+        Ok(resp)
+    }
 }
 
 pub fn create_provider(

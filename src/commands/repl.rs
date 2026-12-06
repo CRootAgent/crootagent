@@ -29,7 +29,10 @@ pub async fn run_single_task(prompt: &str, cli: &Cli, config: &Config) -> Result
     };
     let router = LlmRouter::new(&fallback_prov, cli.model.as_deref(), config)?;
     let tools = ToolRegistry::new();
-    let agent = Agent::new(Arc::new(router), tools, config.clone(), cli.yes);
+    let mut agent = Agent::new(Arc::new(router), tools, config.clone(), cli.yes);
+    if !config.mcp_servers.is_empty() {
+        agent.sync_mcp_tools().await;
+    }
     let attachments = build_media_attachments_from_paths(&cli.media)?;
 
     println!("{}", format!("🚀 Menjalankan task: '{}'", prompt).bold());
@@ -60,7 +63,10 @@ pub async fn run_interactive_session(
     let provider_name = resolved_provider.as_str();
     let router = LlmRouter::new(provider_name, cli.model.as_deref(), config)?;
     let tools = ToolRegistry::new();
-    let agent = Agent::new(Arc::new(router), tools, config.clone(), cli.yes);
+    let mut agent = Agent::new(Arc::new(router), tools, config.clone(), cli.yes);
+    if !config.mcp_servers.is_empty() {
+        agent.sync_mcp_tools().await;
+    }
 
     let db = Database::open_default().ok();
     let doc_count = if let Some(d) = &db {

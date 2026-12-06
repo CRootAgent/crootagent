@@ -17,6 +17,7 @@ use std::time::Instant;
 use crate::config::{Config, PermissionMode, SkillActivation};
 use crate::db::{Database, DbMediaAsset};
 use crate::document::DocumentEngine;
+use crate::i18n::UiLang;
 use crate::media::{MediaEngine, MediaKind};
 use crate::session::Session;
 use crate::skills;
@@ -30,9 +31,9 @@ use super::state::{
     TerminalGuard, TuiApp,
 };
 use super::tasks::{
-    spawn_agent_task, spawn_agent_task_with_media, spawn_fetch_models_task,
-    spawn_install_skill_task, spawn_media_tool_task, start_prompt_task_with_media,
-    start_queued_task, BgTaskOutput,
+    spawn_agent_task, spawn_agent_task_with_media, spawn_compact_task, spawn_fetch_models_task,
+    spawn_install_skill_task, spawn_mcp_sync_task, spawn_media_tool_task,
+    start_prompt_task_with_media, start_queued_task, BgTaskOutput,
 };
 use super::{COLOR_PLAN, COLOR_STUDY};
 
@@ -127,7 +128,7 @@ pub async fn run_tui_with_media(
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let (task_tx, mut task_rx) = tokio::sync::mpsc::channel::<BgTaskOutput>(16);
+    let (task_tx, mut task_rx) = tokio::sync::mpsc::channel::<BgTaskOutput>(512);
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
 
     loop {
@@ -147,9 +148,32 @@ pub async fn run_tui_with_media(
             }
         }
 
-        // Check if background task emitted a confirmation request or finished
+        // Check if background task emitted a confirmation request, progress, or finished
         while let Ok(output) = task_rx.try_recv() {
             match output {
+                BgTaskOutput::Progress(status) => {
+                    app.progress_status = Some(status.clone());
+                    if app.progress_history.last() != Some(&status) {
+                        app.progress_history.push(status);
+                        if app.progress_history.len() > 4 {
+                            app.progress_history.remove(0);
+                        }
+                    }
+                }
+                BgTaskOutput::StreamReset => {
+                    app.streaming_text.clear();
+                    app.streaming_reasoning.clear();
+                }
+                BgTaskOutput::StreamDelta { is_reasoning, chunk } => {
+                    if is_reasoning {
+                        app.streaming_reasoning.push_str(&chunk);
+                    } else {
+                        app.streaming_text.push_str(&chunk);
+                    }
+                    if app.scroll_offset_from_bottom <= 2 {
+                        app.scroll_to_bottom();
+                    }
+                }
                 BgTaskOutput::ConfirmTool { request, responder } => {
                     app.pending_confirm = Some(PendingConfirmState {
                         request,
@@ -162,6 +186,10 @@ pub async fn run_tui_with_media(
                     active_task = None;
                     app.is_loading = false;
                     app.loading_started_at = None;
+                    app.progress_status = None;
+                    app.progress_history.clear();
+                    app.streaming_text.clear();
+                    app.streaming_reasoning.clear();
                     app.interrupt_armed = false;
                     app.armed_time = None;
                     app.pending_confirm = None;
@@ -319,6 +347,34 @@ pub async fn run_tui_with_media(
                             app.scroll_to_bottom();
                             should_auto_dequeue = true;
                         }
+                        BgTaskOutput::CompactDone { session, message } => {
+                            app.session = session;
+                            app.messages.push(ChatMessageItem {
+                                sender: "System".to_string(),
+                                text: message,
+                                reasoning: None,
+                                tokens: None,
+                                mode_name: app.mode.name().to_string(),
+                                mode_color: app.mode.color(),
+                                model_info: format!("{} {}", app.active_model, app.active_provider),
+                            });
+                            app.scroll_to_bottom();
+                            should_auto_dequeue = true;
+                        }
+                        BgTaskOutput::McpSynced { message, tools } => {
+                            app.agent.tools = tools;
+                            app.messages.push(ChatMessageItem {
+                                sender: "System".to_string(),
+                                text: message,
+                                reasoning: None,
+                                tokens: None,
+                                mode_name: app.mode.name().to_string(),
+                                mode_color: app.mode.color(),
+                                model_info: format!("{} {}", app.active_model, app.active_provider),
+                            });
+                            app.scroll_to_bottom();
+                            should_auto_dequeue = true;
+                        }
                         BgTaskOutput::Error(err_msg) => {
                             let formatted = format_api_error(&err_msg);
                             app.api_error = Some(formatted.clone());
@@ -333,7 +389,10 @@ pub async fn run_tui_with_media(
                             });
                             app.scroll_to_bottom();
                         }
-                        BgTaskOutput::ConfirmTool { .. } => unreachable!(),
+                        BgTaskOutput::Progress(_)
+                        | BgTaskOutput::StreamDelta { .. }
+                        | BgTaskOutput::StreamReset
+                        | BgTaskOutput::ConfirmTool { .. } => unreachable!(),
                     }
 
                     if should_auto_dequeue {
@@ -517,6 +576,9 @@ pub async fn run_tui_with_media(
                                 h.abort();
                             }
                             app.is_loading = false;
+                            app.loading_started_at = None;
+                            app.progress_status = None;
+                            app.progress_history.clear();
                             app.interrupt_armed = false;
                             app.armed_time = None;
                             app.messages.push(ChatMessageItem {
@@ -845,6 +907,31 @@ pub async fn run_tui_with_media(
                                     "permissions_ui" => {
                                         app.open_permissions_modal();
                                     }
+                                    "language_ui" => {
+                                        app.open_language_modal();
+                                    }
+                                    "compact_ctx" => {
+                                        active_task = Some(spawn_compact_task(task_tx.clone(), &mut app));
+                                    }
+                                    "undo_file" => {
+                                        let txt = match app.agent.undo_last_checkpoint() {
+                                            Ok(msg) => msg,
+                                            Err(e) => format!("✖ {}", e),
+                                        };
+                                        app.messages.push(ChatMessageItem {
+                                            sender: "System".to_string(),
+                                            text: txt,
+                                            reasoning: None,
+                                            tokens: None,
+                                            mode_name: app.mode.name().to_string(),
+                                            mode_color: app.mode.color(),
+                                            model_info: format!("{} {}", app.active_model, app.active_provider),
+                                        });
+                                        app.scroll_to_bottom();
+                                    }
+                                    "mcp_sync" => {
+                                        active_task = Some(spawn_mcp_sync_task(task_tx.clone(), &mut app));
+                                    }
                                     "usage_ui" => {
                                         app.open_usage_modal();
                                     }
@@ -916,6 +1003,20 @@ pub async fn run_tui_with_media(
                                         });
                                         app.scroll_to_bottom();
                                         app.input = "/custom ".to_string();
+                                        app.cursor_position = app.input.len();
+                                    }
+                                    "export_keys_hint" => {
+                                        app.messages.push(ChatMessageItem {
+                                            sender: "System".to_string(),
+                                            text: "Sinkronisasi API tanpa login antar CLI, Web Lontar, & Android:\n• Ekspor paket terenkripsi: `/export-keys <pin_min_4> [keys.lontar]`\n• Impor paket dari perangkat lain: `/import-keys <teks_atau_file> <pin> [--replace]`\nAtau lewat terminal: `lontar config export --copy` / `lontar config import keys.lontar`".to_string(),
+                                            mode_name: app.mode.name().to_string(),
+                                            mode_color: app.mode.color(),
+                                            model_info: format!("{} {}", app.active_model, app.active_provider),
+                                            reasoning: None,
+                                            tokens: None,
+                                        });
+                                        app.scroll_to_bottom();
+                                        app.input = "/export-keys ".to_string();
                                         app.cursor_position = app.input.len();
                                     }
                                     "fetch_models" => {
@@ -1421,6 +1522,38 @@ pub async fn run_tui_with_media(
                     continue;
                 }
 
+                // Modal 10: Language & Settings Modal (/language | /settings)
+                if app.show_language_modal {
+                    let langs = UiLang::all();
+                    match (key.modifiers, key.code) {
+                        (_, KeyCode::Esc) => {
+                            app.show_language_modal = false;
+                        }
+                        (_, KeyCode::Up) | (_, KeyCode::Char('k')) => {
+                            app.selected_language_index = app.selected_language_index.saturating_sub(1);
+                        }
+                        (_, KeyCode::Down) | (_, KeyCode::Char('j')) => {
+                            if !langs.is_empty() {
+                                app.selected_language_index =
+                                    (app.selected_language_index + 1).min(langs.len() - 1);
+                            }
+                        }
+                        (_, KeyCode::Char(c @ '1'..='9')) => {
+                            let idx = (c as usize) - ('1' as usize);
+                            if idx < langs.len() {
+                                app.selected_language_index = idx;
+                            }
+                        }
+                        (_, KeyCode::Enter) => {
+                            let chosen = UiLang::from_index(app.selected_language_index);
+                            app.show_language_modal = false;
+                            app.apply_language_selection(chosen, true);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
                 // Normal Mode Key Handling
                 match (key.modifiers, key.code) {
                     // Only Ctrl+C quits! Esc does NOT quit!
@@ -1615,6 +1748,59 @@ pub async fn run_tui_with_media(
                                 app.should_quit = true;
                             } else if trimmed == "/clear" {
                                 app.messages.clear();
+                            } else if trimmed == "/compact" {
+                                active_task = Some(spawn_compact_task(task_tx.clone(), &mut app));
+                            } else if trimmed == "/undo" {
+                                let txt = match app.agent.undo_last_checkpoint() {
+                                    Ok(msg) => msg,
+                                    Err(e) => format!("✖ {}", e),
+                                };
+                                app.messages.push(ChatMessageItem {
+                                    sender: "System".to_string(),
+                                    text: txt,
+                                    reasoning: None,
+                                    tokens: None,
+                                    mode_name: app.mode.name().to_string(),
+                                    mode_color: app.mode.color(),
+                                    model_info: format!("{} {}", app.active_model, app.active_provider),
+                                });
+                            } else if trimmed == "/mcp" || trimmed.starts_with("/mcp ") {
+                                active_task = Some(spawn_mcp_sync_task(task_tx.clone(), &mut app));
+                            } else if trimmed == "/language"
+                                || trimmed.starts_with("/language ")
+                                || trimmed == "/bahasa"
+                                || trimmed.starts_with("/bahasa ")
+                                || trimmed == "/lang"
+                                || trimmed.starts_with("/lang ")
+                                || trimmed == "/settings"
+                            {
+                                let arg = trimmed
+                                    .strip_prefix("/language")
+                                    .or_else(|| trimmed.strip_prefix("/bahasa"))
+                                    .or_else(|| trimmed.strip_prefix("/lang"))
+                                    .or_else(|| trimmed.strip_prefix("/settings"))
+                                    .unwrap_or("")
+                                    .trim();
+                                if arg.is_empty() {
+                                    app.open_language_modal();
+                                } else if let Some(chosen) = UiLang::from_code(arg) {
+                                    app.apply_language_selection(chosen, true);
+                                } else {
+                                    let codes: Vec<&str> = UiLang::all().iter().map(|l| l.code()).collect();
+                                    app.messages.push(ChatMessageItem {
+                                        sender: "Error".to_string(),
+                                        text: format!(
+                                            "Kode bahasa '{}' tidak dikenal. Pilihan: {}",
+                                            arg,
+                                            codes.join(", ")
+                                        ),
+                                        reasoning: None,
+                                        tokens: None,
+                                        mode_name: app.mode.name().to_string(),
+                                        mode_color: app.mode.color(),
+                                        model_info: format!("{} {}", app.active_model, app.active_provider),
+                                    });
+                                }
                             } else if trimmed == "/permissions" || trimmed.starts_with("/permissions ") {
                                 let arg = trimmed.trim_start_matches("/permissions").trim();
                                 if arg.is_empty() {
@@ -2015,6 +2201,75 @@ pub async fn run_tui_with_media(
                                     });
                                 }
                                 app.scroll_to_bottom();
+                            } else if trimmed == "/export-keys" || trimmed.starts_with("/export-keys ") {
+                                let rest = trimmed.trim_start_matches("/export-keys").trim();
+                                let parts: Vec<&str> = rest.split_whitespace().collect();
+                                let (sender, text) = if parts.is_empty() {
+                                    (
+                                        "System".to_string(),
+                                        "Format: `/export-keys <pin_min_4> [path_file.lontar]`\nContoh: `/export-keys 2468 keys.lontar`\nPaket `lontar1.` akan disalin ke clipboard (dan disimpan ke berkas jika path diisi).".to_string(),
+                                    )
+                                } else {
+                                    let pin = parts[0];
+                                    let out_path = parts.get(1).map(std::path::Path::new);
+                                    match app.export_keys_bundle(pin, out_path, true) {
+                                        Ok(bundle) => {
+                                            let _ = copy_to_clipboard(&bundle);
+                                            let file_note = out_path
+                                                .map(|p| format!("\n• Tersimpan di file: `{}`", p.display()))
+                                                .unwrap_or_default();
+                                            (
+                                                "System".to_string(),
+                                                format!(
+                                                    "✔ Paket kunci `lontar1.` berhasil dibuat & disalin ke clipboard!{}\n\n`{}`\n\n💡 Gunakan string ini + PIN yang sama di Lontar Web atau Lontar Android.",
+                                                    file_note, bundle
+                                                ),
+                                            )
+                                        }
+                                        Err(e) => ("Error".to_string(), format!("Gagal ekspor paket kunci: {:#}", e)),
+                                    }
+                                };
+                                app.messages.push(ChatMessageItem {
+                                    sender,
+                                    text,
+                                    reasoning: None,
+                                    tokens: None,
+                                    mode_name: app.mode.name().to_string(),
+                                    mode_color: app.mode.color(),
+                                    model_info: format!("{} {}", app.active_model, app.active_provider),
+                                });
+                                app.scroll_to_bottom();
+                            } else if trimmed == "/import-keys" || trimmed.starts_with("/import-keys ") {
+                                let rest = trimmed.trim_start_matches("/import-keys").trim();
+                                let raw_parts: Vec<&str> = rest.split_whitespace().collect();
+                                let replace = raw_parts.iter().any(|p| *p == "--replace");
+                                let args: Vec<&str> = raw_parts
+                                    .into_iter()
+                                    .filter(|p| *p != "--replace")
+                                    .collect();
+                                let (sender, text) = if args.len() < 2 {
+                                    (
+                                        "System".to_string(),
+                                        "Format: `/import-keys <string_lontar1_atau_path_file> <pin> [--replace]`\nContoh: `/import-keys keys.lontar 2468`".to_string(),
+                                    )
+                                } else {
+                                    let pin = args[args.len() - 1];
+                                    let source = args[..args.len() - 1].join(" ");
+                                    match app.import_keys_bundle_with_save(&source, pin, replace, true) {
+                                        Ok(ok_msg) => ("System".to_string(), ok_msg),
+                                        Err(e) => ("Error".to_string(), format!("Gagal impor paket kunci: {:#}", e)),
+                                    }
+                                };
+                                app.messages.push(ChatMessageItem {
+                                    sender,
+                                    text,
+                                    reasoning: None,
+                                    tokens: None,
+                                    mode_name: app.mode.name().to_string(),
+                                    mode_color: app.mode.color(),
+                                    model_info: format!("{} {}", app.active_model, app.active_provider),
+                                });
+                                app.scroll_to_bottom();
                             } else if trimmed == "/disconnect"
                                 || trimmed.starts_with("/disconnect ")
                                 || trimmed.starts_with("/auth logout ")
@@ -2194,6 +2449,23 @@ pub async fn run_tui_with_media(
                                             let target_prov = Config::canonical_provider_name(prefix);
                                             if app.active_provider == target_prov {
                                                 app.persist_active_provider(&target_prov, Some(val));
+                                            }
+                                        } else if matches!(key.to_lowercase().as_str(), "language" | "lang" | "bahasa") {
+                                            let lang = app.ui_lang();
+                                            app.selected_language_index = lang.index();
+                                            let active_prov = app.active_provider.clone();
+                                            let active_mdl = app.active_model.clone();
+                                            app.agent.update_provider(&active_prov, Some(&active_mdl));
+                                            if let Some(first) = app.session.messages.first_mut() {
+                                                if first.role == "system" {
+                                                    let sys = app
+                                                        .agent
+                                                        .config
+                                                        .system_prompt
+                                                        .clone()
+                                                        .unwrap_or_else(|| crate::agent::Agent::system_prompt_for_config(&app.agent.config));
+                                                    first.content = Some(sys);
+                                                }
                                             }
                                         } else {
                                             let active_prov = app.active_provider.clone();

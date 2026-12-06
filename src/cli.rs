@@ -154,6 +154,34 @@ pub enum ConfigCommands {
     },
     /// Initialize or reset configuration
     Init,
+    /// Show or switch UI/AI language (id, en, zh, es, hi, ar, pt, ru, ja, fr, de, ko)
+    Language {
+        /// Language code (optional; lists choices when omitted)
+        code: Option<String>,
+    },
+    /// Export configured API keys & custom endpoints as an encrypted lontar1. bundle
+    Export {
+        /// Optional output .lontar file path
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+        /// PIN/passphrase (minimum 4 chars); prompts securely when omitted
+        #[arg(long)]
+        pin: Option<String>,
+        /// Copy generated bundle string to clipboard
+        #[arg(long)]
+        copy: bool,
+    },
+    /// Import API keys & endpoints from a lontar1. text bundle or .lontar file
+    Import {
+        /// Bundle string starting with lontar1. or path to a .lontar file
+        source: String,
+        /// PIN/passphrase; prompts securely when omitted
+        #[arg(long)]
+        pin: Option<String>,
+        /// Replace all existing API keys instead of merging
+        #[arg(long)]
+        replace: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -164,7 +192,7 @@ pub struct ContextArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ContextCommands {
-    /// Ingest one or more documents (.pdf, .md, .txt, code files) into active session
+    /// Ingest one or more documents (.docx, .pdf, .md, .txt, code files) into active session
     Add {
         /// File paths to ingest
         #[arg(required = true)]

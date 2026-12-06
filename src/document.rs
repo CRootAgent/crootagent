@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
+use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -86,6 +88,12 @@ impl DocumentEngine {
                 let bytes = fs::read(path)?;
                 Ok(Self::extract_pdf_simple(&bytes))
             }
+            "docx" => {
+                let bytes = fs::read(path)
+                    .with_context(|| format!("Gagal membaca file DOCX {:?}", path))?;
+                Self::extract_docx_text(&bytes)
+                    .with_context(|| format!("Gagal mengekstrak teks DOCX dari {:?}", path))
+            }
             _ => {
                 // Plain text / markdown / code
                 let content = fs::read_to_string(path)
@@ -93,6 +101,319 @@ impl DocumentEngine {
                 Ok(content)
             }
         }
+    }
+
+    /// Extract readable text (headers, body paragraphs, tables, footnotes, footers) from a .docx ZIP archive.
+    pub fn extract_docx_text(bytes: &[u8]) -> Result<String> {
+        let entries = Self::read_zip_xml_entries(bytes)?;
+        if entries.is_empty() {
+            anyhow::bail!("Arsip DOCX tidak berisi bagian XML Word yang valid (word/*.xml).");
+        }
+
+        let mut body_parts = Vec::new();
+        let mut header_parts = Vec::new();
+        let mut footer_parts = Vec::new();
+        let mut note_parts = Vec::new();
+
+        for (name, xml_bytes) in entries {
+            let xml = String::from_utf8_lossy(&xml_bytes);
+            let extracted = Self::parse_wordprocessing_xml(&xml);
+            let trimmed = extracted.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if name == "word/document.xml" {
+                body_parts.push(trimmed.to_string());
+            } else if name.starts_with("word/header") {
+                header_parts.push(trimmed.to_string());
+            } else if name.starts_with("word/footer") {
+                footer_parts.push(trimmed.to_string());
+            } else if name == "word/footnotes.xml" || name == "word/endnotes.xml" {
+                note_parts.push(trimmed.to_string());
+            }
+        }
+
+        if body_parts.is_empty() && header_parts.is_empty() && footer_parts.is_empty() && note_parts.is_empty() {
+            anyhow::bail!("Dokumen DOCX terbaca kosong atau tidak memiliki teks yang dapat diekstrak.");
+        }
+
+        let mut sections = Vec::new();
+        if !header_parts.is_empty() {
+            sections.push(header_parts.join("\n"));
+        }
+        sections.extend(body_parts);
+        if !note_parts.is_empty() {
+            sections.push(note_parts.join("\n"));
+        }
+        if !footer_parts.is_empty() {
+            sections.push(footer_parts.join("\n"));
+        }
+
+        Ok(sections.join("\n\n"))
+    }
+
+    fn read_le_u16(slice: &[u8], offset: usize) -> Option<u16> {
+        let b = slice.get(offset..offset + 2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_le_u32(slice: &[u8], offset: usize) -> Option<u32> {
+        let b = slice.get(offset..offset + 4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Read `word/*.xml` entries using the ZIP Central Directory (works even when local headers use bit-3 data descriptors).
+    fn read_zip_xml_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+        const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+        const CD_SIG: u32 = 0x0201_4b50;
+        const LFH_SIG: u32 = 0x0403_4b50;
+
+        if bytes.len() < 22 {
+            anyhow::bail!("Berkas terlalu kecil untuk format arsip ZIP/DOCX.");
+        }
+
+        let min_pos = bytes.len().saturating_sub(65_557);
+        let mut eocd_pos = None;
+        let mut i = bytes.len() - 22;
+        loop {
+            if bytes[i..i + 4] == EOCD_SIG {
+                let comment_len = Self::read_le_u16(bytes, i + 20).unwrap_or(0) as usize;
+                if i + 22 + comment_len == bytes.len() {
+                    eocd_pos = Some(i);
+                    break;
+                }
+            }
+            if i == min_pos {
+                break;
+            }
+            i -= 1;
+        }
+
+        let eocd = eocd_pos.ok_or_else(|| anyhow::anyhow!("Signature ZIP EOCD tidak ditemukan (bukan file DOCX valid)."))?;
+        let cd_size = Self::read_le_u32(bytes, eocd + 12).unwrap_or(0) as usize;
+        let cd_offset = Self::read_le_u32(bytes, eocd + 16).unwrap_or(0) as usize;
+        let cd_end = cd_offset.saturating_add(cd_size);
+        if cd_offset >= bytes.len() || cd_end > bytes.len() {
+            anyhow::bail!("Offset Central Directory ZIP/DOCX tidak valid.");
+        }
+
+        let mut results = Vec::new();
+        let mut cursor = cd_offset;
+        while cursor + 46 <= cd_end {
+            if Self::read_le_u32(bytes, cursor) != Some(CD_SIG) {
+                break;
+            }
+            let method = Self::read_le_u16(bytes, cursor + 10).unwrap_or(0);
+            let comp_size = Self::read_le_u32(bytes, cursor + 20).unwrap_or(0) as usize;
+            let uncomp_size = Self::read_le_u32(bytes, cursor + 24).unwrap_or(0) as usize;
+            let name_len = Self::read_le_u16(bytes, cursor + 28).unwrap_or(0) as usize;
+            let extra_len = Self::read_le_u16(bytes, cursor + 30).unwrap_or(0) as usize;
+            let comment_len = Self::read_le_u16(bytes, cursor + 32).unwrap_or(0) as usize;
+            let local_offset = Self::read_le_u32(bytes, cursor + 42).unwrap_or(0) as usize;
+
+            let name_start = cursor + 46;
+            let next_entry = name_start + name_len + extra_len + comment_len;
+            if next_entry > bytes.len() {
+                break;
+            }
+            let name = String::from_utf8_lossy(&bytes[name_start..name_start + name_len]).to_string();
+            cursor = next_entry;
+
+            let interested = name == "word/document.xml"
+                || name.starts_with("word/header") && name.ends_with(".xml")
+                || name.starts_with("word/footer") && name.ends_with(".xml")
+                || name == "word/footnotes.xml"
+                || name == "word/endnotes.xml";
+            if !interested || local_offset + 30 > bytes.len() {
+                continue;
+            }
+            if Self::read_le_u32(bytes, local_offset) != Some(LFH_SIG) {
+                continue;
+            }
+            let lfh_name_len = Self::read_le_u16(bytes, local_offset + 26).unwrap_or(0) as usize;
+            let lfh_extra_len = Self::read_le_u16(bytes, local_offset + 28).unwrap_or(0) as usize;
+            let data_start = local_offset + 30 + lfh_name_len + lfh_extra_len;
+            let data_end = data_start.saturating_add(comp_size);
+            if data_end > bytes.len() {
+                continue;
+            }
+
+            let compressed = &bytes[data_start..data_end];
+            // Cap decompressed single XML stream to 64 MiB to guard against zip bombs
+            const MAX_XML_BYTES: usize = 64 * 1024 * 1024;
+            let out_bytes = match method {
+                0 => {
+                    if compressed.len() > MAX_XML_BYTES {
+                        anyhow::bail!("Ukuran XML DOCX melebihi batas aman 64 MB.");
+                    }
+                    compressed.to_vec()
+                }
+                8 => {
+                    if uncomp_size > MAX_XML_BYTES {
+                        anyhow::bail!("Ukuran XML DOCX melebihi batas aman 64 MB.");
+                    }
+                    let mut decoder = DeflateDecoder::new(compressed).take((MAX_XML_BYTES + 1) as u64);
+                    let mut buf = Vec::with_capacity(uncomp_size.min(1024 * 1024));
+                    decoder.read_to_end(&mut buf)?;
+                    if buf.len() > MAX_XML_BYTES {
+                        anyhow::bail!("Ukuran XML DOCX melebihi batas aman 64 MB.");
+                    }
+                    buf
+                }
+                other => anyhow::bail!("Metode kompresi ZIP ({}) pada DOCX belum didukung.", other),
+            };
+
+            results.push((name, out_bytes));
+        }
+
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(results)
+    }
+
+    /// Convert WordprocessingML (`word/document.xml`) into structured UTF-8 plain text.
+    fn parse_wordprocessing_xml(xml: &str) -> String {
+        let mut out = String::new();
+        let mut rest = xml;
+        let mut in_table_cell = false;
+        let mut row_cell_count = 0usize;
+        let mut skip_depth = 0usize;
+        let mut in_text = false;
+
+        while let Some(lt) = rest.find('<') {
+            let text_chunk = &rest[..lt];
+            if !text_chunk.is_empty() && skip_depth == 0 && in_text {
+                out.push_str(&Self::decode_xml_entities(text_chunk));
+            }
+            let after_lt = &rest[lt + 1..];
+            let Some(gt) = after_lt.find('>') else {
+                break;
+            };
+            let tag = after_lt[..gt].trim();
+            let is_closing = tag.starts_with('/');
+            let self_closing = !is_closing && tag.ends_with('/');
+            let base_name = tag
+                .trim_start_matches('/')
+                .trim_end_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            let local_name = base_name.rsplit(':').next().unwrap_or(base_name);
+
+            match (is_closing, local_name) {
+                (false, "instrText") | (false, "delText") | (false, "del") if !self_closing => {
+                    skip_depth += 1;
+                }
+                (true, "instrText") | (true, "delText") | (true, "del") => {
+                    skip_depth = skip_depth.saturating_sub(1);
+                }
+                (false, "t") if !self_closing => {
+                    in_text = true;
+                }
+                (true, "t") => {
+                    in_text = false;
+                }
+                (false, "tr") => {
+                    row_cell_count = 0;
+                    in_table_cell = false;
+                }
+                (true, "tr") => {
+                    in_table_cell = false;
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                (false, "tc") => {
+                    if row_cell_count > 0 && !out.ends_with('\t') && !out.ends_with('\n') {
+                        out.push_str(" | ");
+                    }
+                    in_table_cell = true;
+                    row_cell_count += 1;
+                }
+                (true, "tc") => {
+                    while out.ends_with('\n') || (in_table_cell && out.ends_with(' ')) {
+                        out.pop();
+                    }
+                    in_table_cell = false;
+                }
+                (true, "p") if skip_depth == 0 => {
+                    if !in_table_cell && !out.ends_with('\n') {
+                        out.push('\n');
+                    } else if in_table_cell
+                        && !out.ends_with('\n')
+                        && !out.ends_with(' ')
+                        && !out.ends_with(" | ")
+                    {
+                        out.push(' ');
+                    }
+                }
+                (false, "br") | (false, "cr") if skip_depth == 0 => {
+                    out.push('\n');
+                }
+                (false, "tab") if skip_depth == 0 => {
+                    out.push('\t');
+                }
+                _ => {}
+            }
+
+            rest = &after_lt[gt + 1..];
+        }
+
+        if !rest.is_empty() && skip_depth == 0 && in_text {
+            out.push_str(&Self::decode_xml_entities(rest));
+        }
+
+        out.lines()
+            .map(|l| l.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn decode_xml_entities(input: &str) -> String {
+        if !input.contains('&') {
+            return input.to_string();
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut rest = input;
+        while let Some(amp) = rest.find('&') {
+            out.push_str(&rest[..amp]);
+            let after = &rest[amp + 1..];
+            if let Some(semi) = after.find(';') {
+                let entity = &after[..semi];
+                match entity {
+                    "amp" => out.push('&'),
+                    "lt" => out.push('<'),
+                    "gt" => out.push('>'),
+                    "quot" => out.push('"'),
+                    "apos" => out.push('\''),
+                    "nbsp" => out.push(' '),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        if let Ok(cp) = u32::from_str_radix(&entity[2..], 16) {
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    _ if entity.starts_with('#') => {
+                        if let Ok(cp) = entity[1..].parse::<u32>() {
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    _ => {
+                        out.push('&');
+                        out.push_str(entity);
+                        out.push(';');
+                    }
+                }
+                rest = &after[semi + 1..];
+            } else {
+                out.push('&');
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        out
     }
 
     /// Extract text streams from raw PDF bytes (no heavy native C dependencies required)

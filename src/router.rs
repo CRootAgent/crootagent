@@ -2,13 +2,14 @@ use anyhow::Result;
 use async_trait::async_trait;
 use colored::Colorize;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
 use crate::provider::{
     create_provider, fetch_remote_models, is_likely_chat_model, provider_supports_video,
     provider_supports_vision, rank_chat_models, FailoverInfo, LlmProvider, ProviderResponse,
-    TokenUsage,
+    StreamDeltaCallback, TokenUsage,
 };
 use crate::session::ChatMessage;
 use crate::tools::ToolDefinition;
@@ -388,12 +389,15 @@ impl LlmProvider for PlaceholderProvider {
     }
 }
 
+pub type RouterProgressCallback = Arc<dyn Fn(String) + Send + Sync>;
+
 pub struct LlmRouter {
     primary_provider: Arc<dyn LlmProvider>,
     primary_name: String,
     config: Config,
     pub quiet: bool,
     pub health: Arc<Mutex<HealthRegistry>>,
+    pub progress_handler: Option<RouterProgressCallback>,
 }
 
 impl LlmRouter {
@@ -426,7 +430,14 @@ impl LlmRouter {
             config: config.clone(),
             quiet: false,
             health,
+            progress_handler: None,
         })
+    }
+
+    fn emit_progress(&self, msg: String) {
+        if let Some(cb) = &self.progress_handler {
+            cb(msg);
+        }
     }
 
     pub fn update_provider(&mut self, provider_name: &str, model_override: Option<&str>, config: &Config) {
@@ -534,18 +545,45 @@ impl LlmRouter {
         candidates
     }
 
+    async fn call_with_optional_stream(
+        provider: &dyn LlmProvider,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        on_delta: Option<&StreamDeltaCallback>,
+        emitted: &Arc<AtomicBool>,
+    ) -> Result<ProviderResponse> {
+        emitted.store(false, Ordering::SeqCst);
+        if let Some(cb) = on_delta {
+            let cb_owned = cb.clone();
+            let flag = emitted.clone();
+            let wrapped: StreamDeltaCallback = Arc::new(move |delta| {
+                if !matches!(delta, crate::provider::StreamDelta::Reset) {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                cb_owned(delta);
+            });
+            provider.chat_stream(messages, tools, Some(&wrapped)).await
+        } else {
+            provider.chat(messages, tools).await
+        }
+    }
+
     async fn try_dynamic_model_discovery(
         &self,
         messages: &[ChatMessage],
         tools: &[ToolDefinition],
         already_tried: &mut HashSet<(String, String)>,
         reason: &str,
-    ) -> Option<ProviderResponse> {
+        on_delta: Option<&StreamDeltaCallback>,
+        emitted: &Arc<AtomicBool>,
+    ) -> Result<Option<ProviderResponse>> {
+        let lang = self.config.effective_language();
+        self.emit_progress(crate::i18n::fmt_discovering_models(lang, &self.primary_name));
         let base_url = self.config.get_base_url(&self.primary_name);
         let api_key = self.config.get_api_key(&self.primary_name);
-        let remote_models = fetch_remote_models(&self.primary_name, base_url.as_deref(), api_key.as_deref())
-            .await
-            .ok()?;
+        let Ok(remote_models) = fetch_remote_models(&self.primary_name, base_url.as_deref(), api_key.as_deref()).await else {
+            return Ok(None);
+        };
 
         let ranked_chat = rank_chat_models(&remote_models);
         let discovered_list = if ranked_chat.is_empty() {
@@ -559,8 +597,9 @@ impl LlmRouter {
             if !already_tried.insert(key) {
                 continue;
             }
+            self.emit_progress(crate::i18n::fmt_failover_trying(lang, &self.primary_name, &remote_mdl));
             if let Ok(prov) = create_provider(&self.primary_name, Some(&remote_mdl), &self.config) {
-                match prov.chat(messages, tools).await {
+                match Self::call_with_optional_stream(prov.as_ref(), messages, tools, on_delta, emitted).await {
                     Ok(mut resp) => {
                         if let Ok(mut reg) = self.health.lock() {
                             reg.record_success(&self.primary_name, &remote_mdl, resp.usage.as_ref());
@@ -573,36 +612,38 @@ impl LlmRouter {
                             reason: reason.to_string(),
                             discovered_models: discovered_list,
                         });
-                        return Some(resp);
+                        return Ok(Some(resp));
                     }
                     Err(e) => {
                         if let Ok(mut reg) = self.health.lock() {
                             reg.record_failure(&self.primary_name, &remote_mdl, &e.to_string());
                         }
+                        if emitted.load(Ordering::SeqCst) {
+                            return Err(e);
+                        }
                     }
                 }
             }
         }
-        None
-    }
-}
-
-#[async_trait]
-impl LlmProvider for LlmRouter {
-    fn name(&self) -> &'static str {
-        "lontar-router"
+        Ok(None)
     }
 
-    fn model(&self) -> &str {
-        self.primary_provider.model()
-    }
-
-    async fn chat(
+    async fn execute_with_failover(
         &self,
         messages: &[ChatMessage],
         tools: &[ToolDefinition],
+        on_delta: Option<&StreamDeltaCallback>,
     ) -> Result<ProviderResponse> {
-        match self.primary_provider.chat(messages, tools).await {
+        let emitted = Arc::new(AtomicBool::new(false));
+        match Self::call_with_optional_stream(
+            self.primary_provider.as_ref(),
+            messages,
+            tools,
+            on_delta,
+            &emitted,
+        )
+        .await
+        {
             Ok(resp) => {
                 if let Ok(mut reg) = self.health.lock() {
                     reg.record_success(&self.primary_name, self.primary_provider.model(), resp.usage.as_ref());
@@ -613,6 +654,11 @@ impl LlmProvider for LlmRouter {
                 let err_msg = e.to_string();
                 if let Ok(mut reg) = self.health.lock() {
                     reg.record_failure(&self.primary_name, self.primary_provider.model(), &err_msg);
+                }
+
+                // Never stitch half of a streamed answer onto another model's output
+                if emitted.load(Ordering::SeqCst) {
+                    return Err(e);
                 }
 
                 let Some(reason) = classify_failover_reason(&err_msg) else {
@@ -639,27 +685,22 @@ impl LlmProvider for LlmRouter {
                     self.primary_provider.model().to_lowercase(),
                 ));
 
-                // When the user's current provider has never been synced and returns 404/unavailable,
-                // query its live /models endpoint first before falling back to stale static candidates.
                 let already_synced = self.config.get_synced_models(&self.primary_name).is_some();
                 if is_model_unavailable_error(&err_msg)
                     && !already_synced
                     && self.config.has_configured_provider(&self.primary_name)
                 {
                     if let Some(resp) = self
-                        .try_dynamic_model_discovery(messages, tools, &mut tried, reason)
-                        .await
+                        .try_dynamic_model_discovery(messages, tools, &mut tried, reason, on_delta, &emitted)
+                        .await?
                     {
                         return Ok(resp);
                     }
                 }
 
-                // Separate same-provider static candidates from cross-provider candidates so dynamic
-                // /models healing runs before giving up on the user's chosen provider.
                 let has_media = messages.iter().any(|m| !m.attachments.is_empty());
                 let all_candidates = self.build_candidates_for_messages(&err_msg, has_media);
                 let (same_prov, other_prov): (Vec<_>, Vec<_>) = if has_media {
-                    // Preserve modality priority order (video-native -> vision -> text-only)
                     (all_candidates, Vec::new())
                 } else {
                     all_candidates
@@ -667,12 +708,14 @@ impl LlmProvider for LlmRouter {
                         .partition(|(p, _)| p.eq_ignore_ascii_case(&self.primary_name))
                 };
 
+                let lang = self.config.effective_language();
                 for (fb_prov, fb_mdl) in same_prov {
                     if !tried.insert((fb_prov.to_lowercase(), fb_mdl.to_lowercase())) {
                         continue;
                     }
+                    self.emit_progress(crate::i18n::fmt_failover_trying(lang, &fb_prov, &fb_mdl));
                     if let Ok(provider) = create_provider(&fb_prov, Some(&fb_mdl), &self.config) {
-                        match provider.chat(messages, tools).await {
+                        match Self::call_with_optional_stream(provider.as_ref(), messages, tools, on_delta, &emitted).await {
                             Ok(mut resp) => {
                                 if let Ok(mut reg) = self.health.lock() {
                                     reg.record_success(&fb_prov, &fb_mdl, resp.usage.as_ref());
@@ -691,6 +734,9 @@ impl LlmProvider for LlmRouter {
                                 if let Ok(mut reg) = self.health.lock() {
                                     reg.record_failure(&fb_prov, &fb_mdl, &fb_err.to_string());
                                 }
+                                if emitted.load(Ordering::SeqCst) {
+                                    return Err(fb_err);
+                                }
                             }
                         }
                     }
@@ -701,14 +747,15 @@ impl LlmProvider for LlmRouter {
                     && self.config.has_configured_provider(&self.primary_name)
                 {
                     if let Some(resp) = self
-                        .try_dynamic_model_discovery(messages, tools, &mut tried, reason)
-                        .await
+                        .try_dynamic_model_discovery(messages, tools, &mut tried, reason, on_delta, &emitted)
+                        .await?
                     {
                         return Ok(resp);
                     }
                 }
 
                 for (fb_prov, fb_mdl) in other_prov {
+                    self.emit_progress(crate::i18n::fmt_failover_trying(lang, &fb_prov, &fb_mdl));
                     if !self.quiet {
                         eprintln!(
                             "{}",
@@ -716,7 +763,7 @@ impl LlmProvider for LlmRouter {
                         );
                     }
                     if let Ok(provider) = create_provider(&fb_prov, Some(&fb_mdl), &self.config) {
-                        match provider.chat(messages, tools).await {
+                        match Self::call_with_optional_stream(provider.as_ref(), messages, tools, on_delta, &emitted).await {
                             Ok(mut resp) => {
                                 if let Ok(mut reg) = self.health.lock() {
                                     reg.record_success(&fb_prov, &fb_mdl, resp.usage.as_ref());
@@ -750,6 +797,9 @@ impl LlmProvider for LlmRouter {
                                             .dimmed()
                                     );
                                 }
+                                if emitted.load(Ordering::SeqCst) {
+                                    return Err(fb_err);
+                                }
                             }
                         }
                     }
@@ -758,5 +808,37 @@ impl LlmProvider for LlmRouter {
                 Err(e)
             }
         }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for LlmRouter {
+    fn name(&self) -> &'static str {
+        "lontar-router"
+    }
+
+    fn active_provider_name(&self) -> &str {
+        &self.primary_name
+    }
+
+    fn model(&self) -> &str {
+        self.primary_provider.model()
+    }
+
+    async fn chat(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+    ) -> Result<ProviderResponse> {
+        self.execute_with_failover(messages, tools, None).await
+    }
+
+    async fn chat_stream(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        on_delta: Option<&StreamDeltaCallback>,
+    ) -> Result<ProviderResponse> {
+        self.execute_with_failover(messages, tools, on_delta).await
     }
 }

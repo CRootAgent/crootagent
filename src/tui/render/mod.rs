@@ -12,6 +12,9 @@ use ratatui::{
     Frame,
 };
 
+use crate::i18n::{self, TextKey};
+
+use super::clipboard::truncate_text;
 use super::state::TuiApp;
 use super::{
     ACCENT_ORANGE, BG_CANVAS, COLOR_PLAN, COLOR_STUDY, HIGHLIGHT_PEACH, TEXT_DIM, TEXT_MUTED,
@@ -22,9 +25,9 @@ use active::render_active_view;
 use home::render_home_view;
 use media::render_media_modal;
 use modals::{
-    render_commands_modal, render_confirm_modal, render_connect_modal, render_models_modal,
-    render_permissions_modal, render_sessions_modal, render_skills_modal, render_sources_modal,
-    render_usage_modal,
+    render_commands_modal, render_confirm_modal, render_connect_modal, render_language_modal,
+    render_models_modal, render_permissions_modal, render_sessions_modal, render_skills_modal,
+    render_sources_modal, render_usage_modal,
 };
 
 #[allow(dead_code)]
@@ -109,15 +112,19 @@ pub fn render_scanner_spans(frame_index: usize, mode_color: Color) -> Vec<Span<'
 
 #[allow(dead_code)]
 pub fn render_interrupt_status_spans(armed: bool) -> Vec<Span<'static>> {
+    render_interrupt_status_spans_lang(armed, crate::i18n::UiLang::Id)
+}
+
+pub fn render_interrupt_status_spans_lang(armed: bool, lang: crate::i18n::UiLang) -> Vec<Span<'static>> {
     if armed {
         vec![
             Span::styled("  esc ", Style::default().fg(Color::Rgb(251, 191, 36)).add_modifier(Modifier::BOLD)),
-            Span::styled("again to interrupt", Style::default().fg(Color::Rgb(251, 191, 36))),
+            Span::styled(i18n::tr(lang, TextKey::InterruptConfirm), Style::default().fg(Color::Rgb(251, 191, 36))),
         ]
     } else {
         vec![
             Span::styled("  esc ", Style::default().fg(TEXT_PRIMARY).add_modifier(Modifier::BOLD)),
-            Span::styled("interrupt", Style::default().fg(TEXT_MUTED)),
+            Span::styled(i18n::tr(lang, TextKey::InterruptLabel), Style::default().fg(TEXT_MUTED)),
         ]
     }
 }
@@ -171,6 +178,10 @@ pub(crate) fn ui(f: &mut Frame, app: &mut TuiApp) {
         render_media_modal(f, app, size);
     }
 
+    if app.show_language_modal {
+        render_language_modal(f, app, size);
+    }
+
     if app.pending_confirm.is_some() {
         render_confirm_modal(f, app, size);
     }
@@ -186,10 +197,12 @@ pub(crate) fn has_no_blocking_modal(app: &TuiApp) -> bool {
         && !app.show_usage_modal
         && !app.show_skills_modal
         && !app.show_media_modal
+        && !app.show_language_modal
         && app.pending_confirm.is_none()
 }
 
 pub(crate) fn render_composer_status_bar(f: &mut Frame, app: &TuiApp, area: Rect) {
+    let lang = app.ui_lang();
     if app.is_loading {
         let elapsed = app
             .loading_started_at
@@ -200,23 +213,35 @@ pub(crate) fn render_composer_status_bar(f: &mut Frame, app: &TuiApp, area: Rect
         let queue_note = if app.prompt_queue.is_empty() {
             String::new()
         } else {
-            format!(" · Antrean: {}", app.prompt_queue.len())
+            format!(" · {}: {}", i18n::tr(lang, TextKey::QueueWord), app.prompt_queue.len())
         };
-        let mut left_spans = vec![
-            Span::styled(format!("{} ", g), Style::default().fg(PALM_OR_MODE(app.mode.color())).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("Memproses ({:.1}s){}", elapsed, queue_note), Style::default().fg(TEXT_MUTED)),
-        ];
-        left_spans.extend(render_interrupt_status_spans(app.interrupt_armed));
-        let right_spans = vec![
-            Span::styled("enter ", Style::default().fg(TEXT_PRIMARY)),
-            Span::styled("antri  ", Style::default().fg(TEXT_DIM)),
-            Span::styled("ctrl+f ", Style::default().fg(HIGHLIGHT_PEACH).add_modifier(Modifier::BOLD)),
-            Span::styled("paksa", Style::default().fg(TEXT_DIM)),
-        ];
         let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
             .split(area);
+        let interrupt_spans = render_interrupt_status_spans_lang(app.interrupt_armed, lang);
+        let base_label = format!("{} ({:.1}s){}", i18n::tr(lang, TextKey::Processing), elapsed, queue_note);
+        let interrupt_w: usize = interrupt_spans.iter().map(|s| s.content.chars().count()).sum();
+        let avail_status = (cols[0].width as usize)
+            .saturating_sub(2 + base_label.chars().count() + interrupt_w + 3);
+        let status_detail = app
+            .progress_status
+            .as_deref()
+            .filter(|_| avail_status >= 8)
+            .map(|s| format!(" · {}", truncate_text(s, avail_status)))
+            .unwrap_or_default();
+        let mut left_spans = vec![
+            Span::styled(format!("{} ", g), Style::default().fg(PALM_OR_MODE(app.mode.color())).add_modifier(Modifier::BOLD)),
+            Span::styled(base_label, Style::default().fg(TEXT_MUTED)),
+            Span::styled(status_detail, Style::default().fg(HIGHLIGHT_PEACH)),
+        ];
+        left_spans.extend(interrupt_spans);
+        let right_spans = vec![
+            Span::styled("enter ", Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(format!("{}  ", i18n::tr(lang, TextKey::QueueWord)), Style::default().fg(TEXT_DIM)),
+            Span::styled("ctrl+f ", Style::default().fg(HIGHLIGHT_PEACH).add_modifier(Modifier::BOLD)),
+            Span::styled(i18n::tr(lang, TextKey::ForceWord), Style::default().fg(TEXT_DIM)),
+        ];
         f.render_widget(Paragraph::new(Line::from(left_spans)), cols[0]);
         f.render_widget(Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right), cols[1]);
     } else if let Some((ref notice, _)) = app.clipboard_notice {
@@ -234,16 +259,16 @@ pub(crate) fn render_composer_status_bar(f: &mut Frame, app: &TuiApp, area: Rect
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("^Y ", Style::default().fg(TEXT_PRIMARY)),
-                Span::styled("salin  ", Style::default().fg(TEXT_DIM)),
+                Span::styled(format!("{}  ", i18n::tr(lang, TextKey::HintCtrlY)), Style::default().fg(TEXT_DIM)),
                 Span::styled("^P ", Style::default().fg(TEXT_PRIMARY)),
-                Span::styled("menu", Style::default().fg(TEXT_DIM)),
+                Span::styled(i18n::tr(lang, TextKey::HintCtrlP), Style::default().fg(TEXT_DIM)),
             ]))
             .alignment(Alignment::Right),
             cols[1],
         );
     } else {
         let queue_badge = if !app.prompt_queue.is_empty() {
-            format!("Antri:{} · ", app.prompt_queue.len())
+            format!("{}:{} · ", i18n::tr(lang, TextKey::QueueWord), app.prompt_queue.len())
         } else {
             String::new()
         };
@@ -262,11 +287,11 @@ pub(crate) fn render_composer_status_bar(f: &mut Frame, app: &TuiApp, area: Rect
             vec![
                 Span::styled(queue_badge, Style::default().fg(ACCENT_ORANGE)),
                 Span::styled("@ ", Style::default().fg(HIGHLIGHT_PEACH)),
-                Span::styled("file  ", Style::default().fg(TEXT_DIM)),
+                Span::styled(format!("{}  ", i18n::tr(lang, TextKey::HintAtFile)), Style::default().fg(TEXT_DIM)),
                 Span::styled("/ ", Style::default().fg(HIGHLIGHT_PEACH)),
-                Span::styled("perintah  ", Style::default().fg(TEXT_DIM)),
+                Span::styled(format!("{}  ", i18n::tr(lang, TextKey::HintSlashCmd)), Style::default().fg(TEXT_DIM)),
                 Span::styled("tab ", Style::default().fg(TEXT_PRIMARY)),
-                Span::styled(format!("mode ({})", app.mode.name()), Style::default().fg(app.mode.color())),
+                Span::styled(format!("{} ({})", i18n::tr(lang, TextKey::HintTabMode), app.mode.name()), Style::default().fg(app.mode.color())),
             ]
         };
 
@@ -275,13 +300,13 @@ pub(crate) fn render_composer_status_bar(f: &mut Frame, app: &TuiApp, area: Rect
                 Span::styled("^G ", Style::default().fg(TEXT_PRIMARY)),
                 Span::styled("media ", Style::default().fg(TEXT_DIM)),
                 Span::styled("^Y ", Style::default().fg(TEXT_PRIMARY)),
-                Span::styled("salin ", Style::default().fg(TEXT_DIM)),
+                Span::styled(format!("{} ", i18n::tr(lang, TextKey::HintCtrlY)), Style::default().fg(TEXT_DIM)),
                 Span::styled("^O ", Style::default().fg(TEXT_PRIMARY)),
-                Span::styled("izin ", Style::default().fg(TEXT_DIM)),
+                Span::styled(format!("{} ", i18n::tr(lang, TextKey::HintCtrlO)), Style::default().fg(TEXT_DIM)),
                 Span::styled("^U ", Style::default().fg(TEXT_PRIMARY)),
                 Span::styled("api ", Style::default().fg(TEXT_DIM)),
                 Span::styled("^P ", Style::default().fg(TEXT_PRIMARY)),
-                Span::styled("menu ", Style::default().fg(TEXT_DIM)),
+                Span::styled(format!("{} ", i18n::tr(lang, TextKey::HintCtrlP)), Style::default().fg(TEXT_DIM)),
                 Span::styled("^Xm ", Style::default().fg(TEXT_PRIMARY)),
                 Span::styled("mdl", Style::default().fg(TEXT_DIM)),
             ]
@@ -290,13 +315,13 @@ pub(crate) fn render_composer_status_bar(f: &mut Frame, app: &TuiApp, area: Rect
                 Span::styled("^G ", Style::default().fg(TEXT_PRIMARY)),
                 Span::styled("media  ", Style::default().fg(TEXT_DIM)),
                 Span::styled("^Y ", Style::default().fg(TEXT_PRIMARY)),
-                Span::styled("salin  ", Style::default().fg(TEXT_DIM)),
+                Span::styled(format!("{}  ", i18n::tr(lang, TextKey::HintCtrlY)), Style::default().fg(TEXT_DIM)),
                 Span::styled("^O ", Style::default().fg(TEXT_PRIMARY)),
-                Span::styled("izin  ", Style::default().fg(TEXT_DIM)),
+                Span::styled(format!("{}  ", i18n::tr(lang, TextKey::HintCtrlO)), Style::default().fg(TEXT_DIM)),
                 Span::styled("^U ", Style::default().fg(TEXT_PRIMARY)),
-                Span::styled("token  ", Style::default().fg(TEXT_DIM)),
+                Span::styled(format!("{}  ", i18n::tr(lang, TextKey::HintCtrlU)), Style::default().fg(TEXT_DIM)),
                 Span::styled("^P ", Style::default().fg(TEXT_PRIMARY)),
-                Span::styled("menu  ", Style::default().fg(TEXT_DIM)),
+                Span::styled(format!("{}  ", i18n::tr(lang, TextKey::HintCtrlP)), Style::default().fg(TEXT_DIM)),
                 Span::styled("^X m ", Style::default().fg(TEXT_PRIMARY)),
                 Span::styled("model", Style::default().fg(TEXT_DIM)),
             ]

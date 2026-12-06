@@ -1,3 +1,4 @@
+use super::workspace_ignore::{glob_matches, GitignoreMatcher};
 use super::Tool;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -7,39 +8,29 @@ use std::path::Path;
 
 pub struct FindFilesTool;
 
-fn should_skip_dir(name: &str) -> bool {
-    matches!(name, ".git" | "target" | "node_modules" | ".next" | "dist" | "build")
-}
-
 fn matches_pattern(haystack_lower: &str, pattern_lower: &str) -> bool {
     if pattern_lower.is_empty() {
         return true;
     }
-    if !pattern_lower.contains('*') {
+    if !pattern_lower.contains('*') && !pattern_lower.contains('?') {
         return haystack_lower.contains(pattern_lower);
     }
-    // Simple glob match on `*` segments in order (supports `*.rs`, `*foo*`, `src/*.ts`)
-    let parts: Vec<&str> = pattern_lower.split('*').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        return true;
-    }
-    let mut rest = haystack_lower;
-    for (idx, part) in parts.iter().enumerate() {
-        if let Some(pos) = rest.find(part) {
-            rest = &rest[pos + part.len()..];
-            if idx + 1 == parts.len() && !pattern_lower.ends_with('*') && !haystack_lower.ends_with(part) {
-                return false;
-            }
-        } else {
-            return false;
-        }
-    }
-    true
+    glob_matches(pattern_lower, haystack_lower)
 }
 
-pub fn collect_workspace_files(root: &Path, pattern_lower: &str, max_results: usize, out: &mut Vec<String>) {
+fn collect_with_matcher(
+    root: &Path,
+    pattern_lower: &str,
+    respect_gitignore: bool,
+    gitignore: &mut GitignoreMatcher,
+    max_results: usize,
+    out: &mut Vec<String>,
+) {
     if out.len() >= max_results {
         return;
+    }
+    if respect_gitignore {
+        gitignore.load_dir(root);
     }
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -48,12 +39,12 @@ pub fn collect_workspace_files(root: &Path, pattern_lower: &str, max_results: us
     paths.sort();
 
     for p in paths {
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if p.is_dir() {
-            if should_skip_dir(name) {
-                continue;
-            }
-            collect_workspace_files(&p, pattern_lower, max_results, out);
+        let is_dir = p.is_dir();
+        if respect_gitignore && gitignore.is_ignored(&p, is_dir) {
+            continue;
+        }
+        if is_dir {
+            collect_with_matcher(&p, pattern_lower, respect_gitignore, gitignore, max_results, out);
         } else {
             let rel = p.to_string_lossy().trim_start_matches("./").to_string();
             if matches_pattern(&rel.to_lowercase(), pattern_lower) {
@@ -66,6 +57,11 @@ pub fn collect_workspace_files(root: &Path, pattern_lower: &str, max_results: us
     }
 }
 
+pub fn collect_workspace_files(root: &Path, pattern_lower: &str, max_results: usize, out: &mut Vec<String>) {
+    let mut gitignore = GitignoreMatcher::from_root(root);
+    collect_with_matcher(root, pattern_lower, true, &mut gitignore, max_results, out);
+}
+
 #[async_trait]
 impl Tool for FindFilesTool {
     fn name(&self) -> &'static str {
@@ -73,7 +69,7 @@ impl Tool for FindFilesTool {
     }
 
     fn description(&self) -> &'static str {
-        "Mencari file berdasarkan nama atau ekstensi di workspace (mengabaikan .git dan target/)."
+        "Mencari file berdasarkan nama atau glob di workspace secara otomatis mematuhi .gitignore."
     }
 
     fn parameters(&self) -> Value {

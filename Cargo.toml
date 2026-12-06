@@ -2,7 +2,7 @@
 name = "lontar"
 version = "0.2.0"
 edition = "2021"
-authors = ["Ahmad Zakky Nurfauzan <ahmadzakky2862@gmail.com>"]
+authors = ["Ahmad Zakky Nurfauzan <ahmadzakky2862@gmail.com>", "Izat Ibrahimovic Irawan"]
 description = "Ultra-lightweight CLI AI Agent with NotebookLM document integration, universal free LLM routing, and OpenCode-inspired terminal UX"
 license = "GPL-3.0"
 repository = "https://github.com/CRootAgent/crootagent"
@@ -31,7 +31,14 @@ similar = "2.5"
 ratatui = "0.29"
 crossterm = { version = "0.28", features = ["event-stream"] }
 lopdf = "0.47.0"
+flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+rand = "0.8"
 
 [dev-dependencies]
 tempfile = "3.10"

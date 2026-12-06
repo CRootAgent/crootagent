@@ -1,6 +1,6 @@
 use super::{
     extract_video_keyframes_cached_b64, format_attachment_summary, inline_image_base64,
-    LlmProvider, ProviderResponse, TokenUsage,
+    LlmProvider, ProviderResponse, SseLineReader, StreamDelta, StreamDeltaCallback, TokenUsage,
 };
 use crate::media::MediaKind;
 use crate::session::{ChatMessage, ToolCall};
@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 pub fn build_anthropic_messages(messages: &[ChatMessage]) -> (String, Vec<Value>) {
@@ -162,6 +163,262 @@ impl AnthropicProvider {
     }
 }
 
+#[derive(Default)]
+struct AnthropicPartialTool {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+pub struct AnthropicStreamAcc {
+    model: String,
+    text: String,
+    thinking: String,
+    tool_calls: BTreeMap<usize, AnthropicPartialTool>,
+    stop_reason: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+impl AnthropicStreamAcc {
+    pub fn new(model: String) -> Self {
+        Self {
+            model,
+            text: String::new(),
+            thinking: String::new(),
+            tool_calls: BTreeMap::new(),
+            stop_reason: None,
+            input_tokens: 0,
+            output_tokens: 0,
+        }
+    }
+
+    pub fn apply_sse_data(
+        &mut self,
+        data: &str,
+        on_delta: Option<&StreamDeltaCallback>,
+    ) -> Result<()> {
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(());
+        }
+        let val: Value = serde_json::from_str(trimmed)
+            .with_context(|| format!("Gagal parse frame SSE Anthropic: {}", trimmed))?;
+        let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match ev_type {
+            "error" => anyhow::bail!("Stream error Anthropic: {}", val),
+            "message_start" => {
+                if let Some(u) = val.pointer("/message/usage") {
+                    self.input_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(self.input_tokens);
+                }
+            }
+            "content_block_start" => {
+                let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if let Some(block) = val.get("content_block") {
+                    if block.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                        let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        self.tool_calls.insert(
+                            idx,
+                            AnthropicPartialTool {
+                                id,
+                                name,
+                                arguments: String::new(),
+                            },
+                        );
+                    }
+                }
+            }
+            "content_block_delta" => {
+                let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if let Some(delta) = val.get("delta") {
+                    match delta.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                        "text_delta" => {
+                            if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {
+                                self.text.push_str(t);
+                                if let Some(cb) = on_delta {
+                                    cb(StreamDelta::Text(t.to_string()));
+                                }
+                            }
+                        }
+                        "thinking_delta" => {
+                            if let Some(t) = delta.get("thinking").and_then(|v| v.as_str()) {
+                                self.thinking.push_str(t);
+                                if let Some(cb) = on_delta {
+                                    cb(StreamDelta::Reasoning(t.to_string()));
+                                }
+                            }
+                        }
+                        "input_json_delta" => {
+                            if let Some(pj) = delta.get("partial_json").and_then(|v| v.as_str()) {
+                                if let Some(entry) = self.tool_calls.get_mut(&idx) {
+                                    entry.arguments.push_str(pj);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(sr) = val.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
+                    self.stop_reason = Some(sr.to_string());
+                }
+                if let Some(out_tok) = val.pointer("/usage/output_tokens").and_then(|v| v.as_u64()) {
+                    self.output_tokens = out_tok;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn into_response(self) -> ProviderResponse {
+        let trimmed_text = self.text.trim().to_string();
+        let trimmed_think = self.thinking.trim().to_string();
+        let calls: Vec<ToolCall> = self
+            .tool_calls
+            .into_values()
+            .filter(|c| !c.name.trim().is_empty())
+            .map(|c| ToolCall {
+                id: c.id,
+                name: c.name,
+                arguments: if c.arguments.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    c.arguments
+                },
+            })
+            .collect();
+        let total = self.input_tokens + self.output_tokens;
+        ProviderResponse {
+            content: if trimmed_text.is_empty() { None } else { Some(trimmed_text) },
+            reasoning: if trimmed_think.is_empty() { None } else { Some(trimmed_think) },
+            tool_calls: if calls.is_empty() { None } else { Some(calls) },
+            model_name: format!("anthropic:{}", self.model),
+            finish_reason: self.stop_reason,
+            usage: if total == 0 {
+                None
+            } else {
+                Some(TokenUsage {
+                    prompt_tokens: self.input_tokens,
+                    completion_tokens: self.output_tokens,
+                    total_tokens: total,
+                })
+            },
+            failover: None,
+        }
+    }
+}
+
+pub fn parse_anthropic_json_response(model: &str, res_json: &Value) -> ProviderResponse {
+    let content_arr = res_json.get("content").and_then(|c| c.as_array());
+
+    let mut text_parts = Vec::new();
+    let mut thinking_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+
+    if let Some(blocks) = content_arr {
+        for block in blocks {
+            let block_type = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if block_type == "text" {
+                if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                    text_parts.push(t.to_string());
+                }
+            } else if block_type == "thinking" {
+                if let Some(t) = block.get("thinking").and_then(|v| v.as_str()) {
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        thinking_parts.push(trimmed.to_string());
+                    }
+                }
+            } else if block_type == "tool_use" {
+                let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let input = block.get("input").unwrap_or(&json!({})).to_string();
+                tool_calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments: input,
+                });
+            }
+        }
+    }
+
+    let content = if !text_parts.is_empty() {
+        Some(text_parts.join("\n"))
+    } else {
+        None
+    };
+    let reasoning = if !thinking_parts.is_empty() {
+        Some(thinking_parts.join("\n\n"))
+    } else {
+        None
+    };
+
+    let stop_reason = res_json
+        .get("stop_reason")
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string());
+
+    let usage = res_json.get("usage").and_then(|u| {
+        let prompt_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let completion_tokens = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let total_tokens = prompt_tokens + completion_tokens;
+        if total_tokens == 0 {
+            None
+        } else {
+            Some(TokenUsage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+            })
+        }
+    });
+
+    ProviderResponse {
+        content,
+        reasoning,
+        tool_calls: if !tool_calls.is_empty() { Some(tool_calls) } else { None },
+        model_name: format!("anthropic:{}", model),
+        finish_reason: stop_reason,
+        usage,
+        failover: None,
+    }
+}
+
+impl AnthropicProvider {
+    fn build_request_body(&self, messages: &[ChatMessage], tools: &[ToolDefinition], stream: bool) -> Value {
+        let (system_prompt, formatted_messages) = build_anthropic_messages(messages);
+
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": 8192,
+            "messages": formatted_messages,
+        });
+        if stream {
+            body["stream"] = json!(true);
+        }
+        if !system_prompt.is_empty() {
+            body["system"] = json!(system_prompt);
+        }
+        if !tools.is_empty() {
+            let tools_json: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": t.parameters
+                    })
+                })
+                .collect();
+            body["tools"] = json!(tools_json);
+        }
+        body
+    }
+}
+
 #[async_trait]
 impl LlmProvider for AnthropicProvider {
     fn name(&self) -> &'static str {
@@ -178,31 +435,7 @@ impl LlmProvider for AnthropicProvider {
         tools: &[ToolDefinition],
     ) -> Result<ProviderResponse> {
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        let (system_prompt, formatted_messages) = build_anthropic_messages(messages);
-
-        let mut body = json!({
-            "model": self.model,
-            "max_tokens": 8192,
-            "messages": formatted_messages,
-        });
-
-        if !system_prompt.is_empty() {
-            body["system"] = json!(system_prompt);
-        }
-
-        if !tools.is_empty() {
-            let tools_json: Vec<Value> = tools
-                .iter()
-                .map(|t| {
-                    json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "input_schema": t.parameters
-                    })
-                })
-                .collect();
-            body["tools"] = json!(tools_json);
-        }
+        let body = self.build_request_body(messages, tools, false);
 
         let res = self
             .client
@@ -224,79 +457,72 @@ impl LlmProvider for AnthropicProvider {
 
         let res_json: Value = serde_json::from_str(&res_text)
             .with_context(|| "Gagal parse respons JSON dari Anthropic")?;
+        Ok(parse_anthropic_json_response(&self.model, &res_json))
+    }
 
-        let content_arr = res_json.get("content").and_then(|c| c.as_array());
+    async fn chat_stream(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        on_delta: Option<&StreamDeltaCallback>,
+    ) -> Result<ProviderResponse> {
+        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
+        let body = self.build_request_body(messages, tools, true);
 
-        let mut text_parts = Vec::new();
-        let mut thinking_parts = Vec::new();
-        let mut tool_calls = Vec::new();
+        let mut res = self
+            .client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("Gagal memanggil API Anthropic di {}", url))?;
 
-        if let Some(blocks) = content_arr {
-            for block in blocks {
-                let block_type = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                if block_type == "text" {
-                    if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
-                        text_parts.push(t.to_string());
-                    }
-                } else if block_type == "thinking" {
-                    if let Some(t) = block.get("thinking").and_then(|v| v.as_str()) {
-                        let trimmed = t.trim();
-                        if !trimmed.is_empty() {
-                            thinking_parts.push(trimmed.to_string());
-                        }
-                    }
-                } else if block_type == "tool_use" {
-                    let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let input = block.get("input").unwrap_or(&json!({})).to_string();
-                    tool_calls.push(ToolCall {
-                        id,
-                        name,
-                        arguments: input,
-                    });
+        let status = res.status();
+        if !status.is_success() {
+            let res_text = res.text().await.unwrap_or_default();
+            anyhow::bail!("Error dari Anthropic API (HTTP {}): {}", status, res_text);
+        }
+
+        let is_sse = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_lowercase().contains("text/event-stream"))
+            .unwrap_or(false);
+
+        if !is_sse {
+            let res_text = res.text().await.unwrap_or_default();
+            let res_json: Value = serde_json::from_str(&res_text)
+                .with_context(|| "Gagal parse respons JSON dari Anthropic")?;
+            let resp = parse_anthropic_json_response(&self.model, &res_json);
+            if let Some(cb) = on_delta {
+                if let Some(ref r) = resp.reasoning {
+                    cb(StreamDelta::Reasoning(r.clone()));
+                }
+                if let Some(ref c) = resp.content {
+                    cb(StreamDelta::Text(c.clone()));
+                }
+            }
+            return Ok(resp);
+        }
+
+        let mut reader = SseLineReader::default();
+        let mut acc = AnthropicStreamAcc::new(self.model.clone());
+        while let Some(chunk) = res.chunk().await? {
+            for line in reader.push_bytes(&chunk) {
+                if let Some(data) = line.strip_prefix("data:") {
+                    acc.apply_sse_data(data, on_delta)?;
                 }
             }
         }
-
-        let content = if !text_parts.is_empty() {
-            Some(text_parts.join("\n"))
-        } else {
-            None
-        };
-        let reasoning = if !thinking_parts.is_empty() {
-            Some(thinking_parts.join("\n\n"))
-        } else {
-            None
-        };
-
-        let stop_reason = res_json
-            .get("stop_reason")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string());
-
-        let usage = res_json.get("usage").and_then(|u| {
-            let prompt_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-            let completion_tokens = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-            let total_tokens = prompt_tokens + completion_tokens;
-            if total_tokens == 0 {
-                None
-            } else {
-                Some(TokenUsage {
-                    prompt_tokens,
-                    completion_tokens,
-                    total_tokens,
-                })
+        for line in reader.finish() {
+            if let Some(data) = line.strip_prefix("data:") {
+                acc.apply_sse_data(data, on_delta)?;
             }
-        });
-
-        Ok(ProviderResponse {
-            content,
-            reasoning,
-            tool_calls: if !tool_calls.is_empty() { Some(tool_calls) } else { None },
-            model_name: format!("anthropic:{}", self.model),
-            finish_reason: stop_reason,
-            usage,
-            failover: None,
-        })
+        }
+        Ok(acc.into_response())
     }
 }
