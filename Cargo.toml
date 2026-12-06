@@ -1,8 +1,8 @@
 [package]
 name = "lontar"
-version = "0.2.0"
+version = "1.3.0"
 edition = "2021"
-authors = ["Ahmad Zakky Nurfauzan <ahmadzakky2862@gmail.com>", "Izat Ibrahimovic Irawan"]
+authors = ["Ahmad Zakky Nurfauzan (NPM 714250028) <ahmadzakky2862@gmail.com>", "Izat Ibrahimovic Irawan (NPM 714250024)"]
 description = "Ultra-lightweight CLI AI Agent with NotebookLM document integration, universal free LLM routing, and OpenCode-inspired terminal UX"
 license = "GPL-3.0"
 repository = "https://github.com/CRootAgent/crootagent"

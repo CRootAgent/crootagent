@@ -121,7 +121,7 @@ jobs:
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
           else
-            VERSION=$(grep '^version' Cargo.toml | head -n1 | cut -d '"' -f2)
+            VERSION=$(grep '^version' Cargo.toml | head -n1 | cut -d '"' -f2 | sed 's/\.0$//')
             TAG_NAME="v${VERSION}"
             if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
               TAG_NAME="v${VERSION}.${{ github.run_number }}"

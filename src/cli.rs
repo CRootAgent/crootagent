@@ -3,8 +3,8 @@ use clap::{Args, Parser, Subcommand};
 #[derive(Parser, Debug)]
 #[command(
     name = "lontar",
-    author = "Ahmad Zakky Nurfauzan <ahmadzakky2862@gmail.com>",
-    version = "0.2.0",
+    author = "Ahmad Zakky Nurfauzan (NPM 714250028) & Izat Ibrahimovic Irawan (NPM 714250024)",
+    version = "1.3",
     about = "Ultra-lightweight CLI AI Agent with NotebookLM document integration, universal free LLM routing, and OpenCode-inspired terminal UX",
     long_about = "LONTAR CLI is an ultra-lightweight, resilient AI Agent built in Rust.\nFeatures deep document grounding (NotebookLM-in-terminal), instant access to universal free LLMs (Groq, Gemini, DeepSeek, OpenRouter, GitHub Models, SambaNova, Mistral, Ollama) with auto-failover, and OpenCode-inspired terminal UI."
 )]

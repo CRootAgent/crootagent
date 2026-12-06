@@ -191,7 +191,8 @@ cargo tarpaulin --out Html --output-dir target/coverage
 - **Judul Proyek:** Rancang Bangun LONTAR CLI: Multi-LLM Zero-Cost Agent dengan Grounding Dokumen NotebookLM dan Antarmuka Terminal Modular
 - **Institusi:** Program Studi D4 Teknik Informatika, Universitas Logistik dan Bisnis Internasional (ULBI)
 - **Dosen Pembimbing:** Rolly Maulana Awangga, S.T., M.T., CAIP.
-- **Pengembang:** Ahmad Zakky Nurfauzan (NIM: 714250028) & Izat Ibrahimovic Irawan (NIM: 714250024)
+- **Pengembang:** Ahmad Zakky Nurfauzan (NPM: 714250028) & Izat Ibrahimovic Irawan (NPM: 714250024)
+- **Versi Ekosistem:** v1.3
 
 ---
 
