@@ -1,5 +1,10 @@
 # Changelog Lontar CLI
 
+## v4.2
+
+### Perbaikan
+- **Bebas Error `403` pada `lontar update`:** Pemeriksaan pembaruan kini membaca redirect publik `github.com/CRootAgent/crootagent/releases/latest` terlebih dahulu (tanpa terkena batas kuota 60 request/jam GitHub REST API pada IP bersama/Wi-Fi kampus), lalu hanya memuat catatan rilis dari API secara opsional bila ada versi lebih baru.
+
 ## v4.1
 
 ### Peningkatan & Perbaikan
