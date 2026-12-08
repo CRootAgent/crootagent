@@ -1,6 +1,6 @@
 use anyhow::Result;
 use crossterm::{
-    event::{DisableMouseCapture, PopKeyboardEnhancementFlags},
+    event::{DisableBracketedPaste, DisableMouseCapture, PopKeyboardEnhancementFlags},
     execute,
     terminal::{disable_raw_mode, LeaveAlternateScreen},
 };
@@ -46,6 +46,7 @@ impl Drop for TerminalGuard {
             stdout,
             PopKeyboardEnhancementFlags,
             DisableMouseCapture,
+            DisableBracketedPaste,
             LeaveAlternateScreen
         );
         let _ = disable_raw_mode();
@@ -1494,34 +1495,55 @@ impl TuiApp {
         self.usage_scroll_offset = 0;
     }
 
-    /// Detect an active `@query` mention ending at the cursor and return `(at_byte_idx, matching_files)`.
-    pub fn get_matching_at_files(&self) -> (usize, Vec<String>) {
+    fn file_completion_context(&self) -> Option<(usize, String, bool)> {
         let up_to_cursor: String = self.input.chars().take(self.cursor_position).collect();
-        let Some(at_pos) = up_to_cursor.rfind('@') else {
-            return (0, Vec::new());
-        };
+
+        for prefix in ["/attach ", "/media attach ", "/context add "] {
+            if let Some(rest) = up_to_cursor.strip_prefix(prefix) {
+                if rest.contains(char::is_whitespace) && !rest.starts_with('"') {
+                    continue;
+                }
+                let clean_q = rest.trim_start_matches('"').to_lowercase();
+                return Some((prefix.len(), clean_q, false));
+            }
+        }
+
+        let at_pos = up_to_cursor.rfind('@')?;
         if at_pos > 0 {
             let prev = up_to_cursor[..at_pos].chars().next_back().unwrap_or(' ');
             if prev.is_alphanumeric() || prev == '_' {
-                return (0, Vec::new());
+                return None;
             }
         }
         let query = &up_to_cursor[at_pos + 1..];
         if query.contains(char::is_whitespace) && !query.starts_with('"') {
-            return (0, Vec::new());
+            return None;
         }
         let clean_q = query.trim_start_matches('"').to_lowercase();
+        Some((at_pos, clean_q, true))
+    }
+
+    /// Detect an active `@query`, `/attach query`, `/media attach query`, or `/context add query` completion target.
+    pub fn get_matching_at_files(&self) -> (usize, Vec<String>) {
+        let Some((trigger_idx, clean_q, _)) = self.file_completion_context() else {
+            return (0, Vec::new());
+        };
         let mut files = Vec::new();
         crate::tools::find_files::collect_workspace_files(Path::new("."), &clean_q, 8, &mut files);
-        (at_pos, files)
+        (trigger_idx, files)
     }
 
     pub fn complete_at_file(&mut self, chosen_path: &str) -> bool {
-        let (at_byte_idx, matches) = self.get_matching_at_files();
-        if matches.is_empty() {
+        let Some((trigger_idx, _, is_at_mention)) = self.file_completion_context() else {
+            return false;
+        };
+        let mut files = Vec::new();
+        let (_, matches) = self.get_matching_at_files();
+        files.extend(matches);
+        if files.is_empty() {
             return false;
         }
-        let before_at = self.input[..at_byte_idx].to_string();
+        let before = self.input[..trigger_idx].to_string();
         let cursor_byte: usize = self
             .input
             .char_indices()
@@ -1530,16 +1552,214 @@ impl TuiApp {
             .unwrap_or(self.input.len());
         let after_cursor = self.input[cursor_byte..].to_string();
 
-        let formatted_ref = if chosen_path.contains(char::is_whitespace) {
-            format!("@\"{}\" ", chosen_path)
+        let formatted_ref = if is_at_mention {
+            if chosen_path.contains(char::is_whitespace) {
+                format!("@\"{}\" ", chosen_path)
+            } else {
+                format!("@{} ", chosen_path)
+            }
+        } else if chosen_path.contains(char::is_whitespace) {
+            format!("\"{}\" ", chosen_path)
         } else {
-            format!("@{} ", chosen_path)
+            format!("{} ", chosen_path)
         };
-        let new_cursor_chars = before_at.chars().count() + formatted_ref.chars().count();
-        self.input = format!("{}{}{}", before_at, formatted_ref, after_cursor);
+        let new_cursor_chars = before.chars().count() + formatted_ref.chars().count();
+        self.input = format!("{}{}{}", before, formatted_ref, after_cursor);
         self.cursor_position = new_cursor_chars;
         self.at_selected_index = 0;
         true
+    }
+
+    pub fn insert_text_at_cursor(&mut self, text: &str) {
+        let byte_idx = self
+            .input
+            .char_indices()
+            .nth(self.cursor_position)
+            .map(|(idx, _)| idx)
+            .unwrap_or(self.input.len());
+        self.input.insert_str(byte_idx, text);
+        self.cursor_position += text.chars().count();
+        self.slash_selected_index = 0;
+        self.at_selected_index = 0;
+    }
+
+    /// Handle pasted or dragged text from Finder/Explorer/Clipboard.
+    pub fn handle_pasted_input(&mut self, raw: &str) {
+        let dropped = parse_dropped_file_paths(raw);
+        if !dropped.is_empty() {
+            let trimmed_cmd = self.input.trim_start();
+            let in_path_command = trimmed_cmd.starts_with("/attach ")
+                || trimmed_cmd.starts_with("/media attach ")
+                || trimmed_cmd.starts_with("/context add ");
+
+            let mut attached_names = Vec::new();
+            for path in dropped {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string_lossy().to_string());
+                let raw_path = path.to_string_lossy().to_string();
+                if !in_path_command && crate::media::MediaEngine::detect_kind(&path).is_some() {
+                    if self.attach_media_path(&path).is_ok() {
+                        attached_names.push(name);
+                    }
+                } else {
+                    let insertion = if in_path_command {
+                        if raw_path.contains(char::is_whitespace) {
+                            format!("\"{}\" ", raw_path)
+                        } else {
+                            format!("{} ", raw_path)
+                        }
+                    } else if raw_path.contains(char::is_whitespace) {
+                        format!("@\"{}\" ", raw_path)
+                    } else {
+                        format!("@{} ", raw_path)
+                    };
+                    self.insert_text_at_cursor(&insertion);
+                    attached_names.push(name);
+                }
+            }
+            if !attached_names.is_empty() {
+                self.set_clipboard_notice(format!("✔ Berkas disisipkan: {}", attached_names.join(", ")));
+            }
+            return;
+        }
+
+        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let clean = normalized.trim_end_matches('\n');
+        if !clean.is_empty() {
+            self.insert_text_at_cursor(clean);
+        }
+    }
+}
+
+fn decode_file_uri(token: &str) -> String {
+    let without_scheme = token
+        .strip_prefix("file://localhost")
+        .or_else(|| token.strip_prefix("file://"))
+        .unwrap_or(token);
+    let bytes = without_scheme.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn resolve_candidate_path(token: &str) -> std::path::PathBuf {
+    let decoded = if token.starts_with("file://") {
+        decode_file_uri(token)
+    } else {
+        token.to_string()
+    };
+    let trimmed = decoded.trim();
+    if trimmed.starts_with("~/") || trimmed == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return std::path::PathBuf::from(trimmed.replacen('~', &home, 1));
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
+/// Extract existing local file or folder paths from Finder/Explorer drag & drop text.
+pub fn parse_dropped_file_paths(raw: &str) -> Vec<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = trimmed.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else {
+                current.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' if current.is_empty() => {
+                quote = Some(c);
+            }
+            '\\' => {
+                if let Some(&next_c) = chars.peek() {
+                    if matches!(next_c, ' ' | '\\' | '\'' | '"' | '(' | ')' | '&') {
+                        current.push(next_c);
+                        chars.next();
+                        continue;
+                    }
+                }
+                current.push('\\');
+            }
+            c if c.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut resolved = Vec::with_capacity(tokens.len());
+    for tok in &tokens {
+        let p = resolve_candidate_path(tok);
+        if p.as_os_str().is_empty() || !p.exists() {
+            return Vec::new();
+        }
+        resolved.push(p);
+    }
+    resolved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_dropped_file_paths;
+
+    #[test]
+    fn parse_dropped_file_paths_handles_spaces_quotes_and_file_urls() {
+        let temp_root = std::env::temp_dir().join(format!("lontar_drop_{}", uuid::Uuid::new_v4()));
+        let spaced_dir = temp_root.join("my folder");
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+        let file_a = spaced_dir.join("test note.txt");
+        let file_b = spaced_dir.join("second.md");
+        std::fs::write(&file_a, "halo").unwrap();
+        std::fs::write(&file_b, "dunia").unwrap();
+
+        let escaped_a = file_a.to_string_lossy().replace(' ', "\\ ");
+        let quoted_b = format!("'{}'", file_b.to_string_lossy());
+        let combined = format!("{} {}", escaped_a, quoted_b);
+        let parsed = parse_dropped_file_paths(&combined);
+        assert_eq!(parsed, vec![file_a.clone(), file_b.clone()]);
+
+        let file_url = format!("file://{}", file_a.to_string_lossy().replace(' ', "%20"));
+        assert_eq!(parse_dropped_file_paths(&file_url), vec![file_a.clone()]);
+
+        assert!(parse_dropped_file_paths("tolong bantu cek bug ini").is_empty());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }
 

@@ -192,7 +192,7 @@ cargo tarpaulin --out Html --output-dir target/coverage
 - **Institusi:** Program Studi D4 Teknik Informatika, Universitas Logistik dan Bisnis Internasional (ULBI)
 - **Dosen Pembimbing:** Rolly Maulana Awangga, S.T., M.T., CAIP.
 - **Pengembang:** Ahmad Zakky Nurfauzan (NPM: 714250028) & Izat Ibrahimovic Irawan (NPM: 714250024)
-- **Versi Ekosistem:** v1.3
+- **Versi Ekosistem:** v3.1
 
 ---
 

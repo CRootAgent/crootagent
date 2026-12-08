@@ -74,7 +74,7 @@ pub(crate) fn render_at_suggestions(f: &mut Frame, app: &TuiApp, card_area: Rect
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(HIGHLIGHT_PEACH))
-        .title(Span::styled(" @ Lampirkan File (↑/↓ · Tab/Enter sisipkan · Esc batal) ", Style::default().fg(TEXT_DIM)))
+        .title(Span::styled(" @ /attach Pilih Berkas (↑/↓ · Tab/Enter sisipkan · Esc batal) ", Style::default().fg(TEXT_DIM)))
         .style(Style::default().bg(BG_MODAL));
 
     let inner = block.inner(popup_rect);

@@ -21,6 +21,7 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem { group: "Skills & Web", name: "Kelola Skills (Auto/Manual & Install)", shortcut: "/skills", action: "skills_list" },
     PaletteItem { group: "Skills & Web", name: "MCP Servers status & tools", shortcut: "/mcp", action: "mcp_sync" },
     PaletteItem { group: "NotebookLM", name: "Ingest document", shortcut: "/context add", action: "context_add" },
+    PaletteItem { group: "Media & Dokumen", name: "Unggah / lampirkan berkas (dokumen, foto, video, audio)", shortcut: "/attach", action: "unified_attach" },
     PaletteItem { group: "NotebookLM", name: "Compact context window", shortcut: "/compact", action: "compact_ctx" },
     PaletteItem { group: "NotebookLM", name: "Inspect sources & tasks", shortcut: "ctrl+t", action: "sources" },
     PaletteItem { group: "Media & Video", name: "Media Inspector & Preview", shortcut: "ctrl+g", action: "media_ui" },
@@ -62,6 +63,11 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         name: "/skills",
         description: "Buka panel interaktif kelola Skill (toggle Auto/Manual & hapus)",
         example: "/skills",
+    },
+    SlashCommandDef {
+        name: "/attach",
+        description: "Unggah/lampirkan file (PDF, DOCX, kode, foto, video, audio)",
+        example: "/attach <path_file> [pertanyaan]",
     },
     SlashCommandDef {
         name: "/context add",

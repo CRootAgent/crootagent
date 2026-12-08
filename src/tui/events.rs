@@ -1,7 +1,7 @@
 use anyhow::Result;
 use crossterm::{
     event::{
-        self, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        self, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
         KeyboardEnhancementFlags, MouseButton, MouseEventKind, PushKeyboardEnhancementFlags,
     },
     execute,
@@ -117,6 +117,7 @@ pub async fn run_tui_with_media(
         crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
         crossterm::cursor::MoveTo(0, 0),
         EnableMouseCapture,
+        EnableBracketedPaste,
         PushKeyboardEnhancementFlags(
             KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
         )
@@ -949,6 +950,10 @@ pub async fn run_tui_with_media(
                                     }
                                     "media_attach" => {
                                         app.input = "/media attach ".to_string();
+                                        app.cursor_position = app.input.len();
+                                    }
+                                    "unified_attach" => {
+                                        app.input = "/attach ".to_string();
                                         app.cursor_position = app.input.len();
                                     }
                                     "clear" => {
@@ -2681,8 +2686,16 @@ pub async fn run_tui_with_media(
                     tokens: None,
                                     });
                                 }
-                            } else if trimmed == "/context add" || trimmed.starts_with("/context add ") || trimmed == "/context" || trimmed.starts_with("/context ") {
-                                let rest = if trimmed.starts_with("/context add ") {
+                            } else if trimmed == "/attach"
+                                || trimmed.starts_with("/attach ")
+                                || trimmed == "/context add"
+                                || trimmed.starts_with("/context add ")
+                                || trimmed == "/context"
+                                || trimmed.starts_with("/context ")
+                            {
+                                let rest = if trimmed.starts_with("/attach ") {
+                                    trimmed.trim_start_matches("/attach ").trim()
+                                } else if trimmed.starts_with("/context add ") {
                                     trimmed.trim_start_matches("/context add ").trim()
                                 } else if trimmed.starts_with("/context ") {
                                     let after = trimmed.trim_start_matches("/context").trim();
@@ -3088,13 +3101,48 @@ pub async fn run_tui_with_media(
                     }
                     (_, KeyCode::Char(c)) => {
                         if let Some(ch) = resolve_char_with_shift(KeyCode::Char(c), key.modifiers) {
-                            app.input.insert(app.cursor_position, ch);
-                            app.cursor_position += 1;
-                            app.slash_selected_index = 0;
-                            app.at_selected_index = 0;
+                            let mut buf = [0u8; 4];
+                            let s = ch.encode_utf8(&mut buf);
+                            app.insert_text_at_cursor(s);
                         }
                     }
                     _ => {}
+                }
+            }
+            Event::Paste(raw) => {
+                if app.pending_confirm.is_some() {
+                    continue;
+                }
+                if app.show_connect_modal {
+                    let clean = raw.trim();
+                    let byte_idx = app
+                        .connect_api_key_input
+                        .char_indices()
+                        .nth(app.connect_cursor_position)
+                        .map(|(i, _)| i)
+                        .unwrap_or(app.connect_api_key_input.len());
+                    app.connect_api_key_input.insert_str(byte_idx, clean);
+                    app.connect_cursor_position += clean.chars().count();
+                } else if app.show_commands_modal {
+                    app.command_search.push_str(raw.trim());
+                    app.selected_command_index = 0;
+                    app.palette_scroll_offset = 0;
+                } else if app.show_models_modal {
+                    app.model_search.push_str(raw.trim());
+                    app.selected_model_index = 0;
+                    app.model_scroll_offset = 0;
+                } else if app.show_sessions_modal && app.pending_session_delete.is_none() {
+                    app.session_search.push_str(raw.trim());
+                    app.selected_session_index = 0;
+                    app.session_scroll_offset = 0;
+                } else if !app.show_sources_modal
+                    && !app.show_permissions_modal
+                    && !app.show_usage_modal
+                    && !app.show_skills_modal
+                    && !app.show_media_modal
+                    && !app.show_language_modal
+                {
+                    app.handle_pasted_input(&raw);
                 }
             }
             _ => {}
