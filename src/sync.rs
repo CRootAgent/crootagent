@@ -575,3 +575,54 @@ pub fn import_bundle_source_to_path(
     cfg.save_to(cfg_path)?;
     Ok(summary)
 }
+
+/// Render a compact Unicode half-block QR code scannable directly from terminal by mobile cameras.
+pub fn render_qr_unicode(data: &str) -> Result<String> {
+    use qrcode::{Color as QrColor, EcLevel, QrCode};
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        bail!("Data QR kosong.");
+    }
+    let code = QrCode::with_error_correction_level(trimmed.as_bytes(), EcLevel::L)
+        .map_err(|e| anyhow::anyhow!("Paket terlalu panjang untuk QR code ({})", e))?;
+    let width = code.width();
+    let is_dark = |x: isize, y: isize| -> bool {
+        if x < 0 || y < 0 || x >= width as isize || y >= width as isize {
+            false
+        } else {
+            code[(x as usize, y as usize)] == QrColor::Dark
+        }
+    };
+
+    let mut out = String::new();
+    let mut y: isize = -1;
+    while y <= width as isize {
+        for x in -1..=(width as isize) {
+            let top = is_dark(x, y);
+            let bot = is_dark(x, y + 1);
+            let ch = match (top, bot) {
+                (true, true) => ' ',
+                (true, false) => '▄',
+                (false, true) => '▀',
+                (false, false) => '█',
+            };
+            out.push(ch);
+        }
+        out.push('\n');
+        y += 2;
+    }
+    Ok(out.trim_end_matches('\n').to_string())
+}
+
+#[cfg(test)]
+mod qr_tests {
+    use super::*;
+
+    #[test]
+    fn renders_scannable_unicode_qr_for_lontar_bundle() {
+        let qr = render_qr_unicode("lontar1.test-salt.test-nonce.test-ciphertext").unwrap();
+        assert!(qr.contains('█'));
+        assert!(qr.lines().count() >= 10);
+        assert!(render_qr_unicode("   ").is_err());
+    }
+}

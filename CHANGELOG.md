@@ -1,5 +1,14 @@
 # Changelog Lontar CLI
 
+## v4.0
+
+### Fitur Baru (Wave 3: Ekosistem & Power User)
+- **QR Code ASCII di Terminal (`lontar config export --qr` & `/export-keys`):** Cetak QR code Unicode kontras tinggi langsung di terminal dari paket `lontar1.` agar bisa dipindai kamera Lontar Android dalam hitungan detik.
+- **Tempel Screenshot Clipboard (`Ctrl+V` / `/paste-image`):** Ambil gambar PNG langsung dari clipboard OS (macOS via `pngpaste`/AppleScript native, Linux via `wl-paste`/`xclip`, Windows via PowerShell) untuk dilampirkan ke prompt multimodal TUI.
+- **Paritas Manajemen Sesi (Pin, Rename & Export):** Menambahkan `lontar session pin <id>`, `lontar session rename <id> <judul>`, serta perintah TUI `/pin`, `/rename <judul>`, dan `/export [path.md]` dengan pengurutan sesi terpin di paling atas.
+- **Diagnostik & Pembaruan (`lontar doctor` & `lontar update`):** Periksa kesehatan konfigurasi, provider aktif, SQLite RAG DB, `ffmpeg`/`ffprobe`, dan `LONTAR.md` dalam satu perintah, serta cek rilis terbaru GitHub lewat `lontar update [--check]`.
+- **Konfigurasi System Prompt Kustom & Temperature:** Menambahkan dukungan `lontar config set system_prompt "..."` dan `lontar config set temperature 0.7` (rentang `0.0` sampai `2.0`).
+
 ## v3.3
 
 ### Fitur Baru (Wave 2: Kualitas Baca, Instruksi Proyek & Scripting)

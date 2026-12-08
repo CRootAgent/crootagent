@@ -7,7 +7,8 @@ use std::io::{self, IsTerminal, Write};
 use lontar::cli::ConfigCommands;
 use lontar::config::Config;
 use lontar::sync::{
-    export_bundle_from_persisted_path, import_bundle_source_to_path, validate_pin,
+    export_bundle_from_persisted_path, import_bundle_source_to_path, render_qr_unicode,
+    validate_pin,
 };
 
 use super::mask_key;
@@ -91,6 +92,16 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
                 }
             );
             println!("Max Iterations    : {}", config.max_iterations);
+            println!(
+                "Temperature       : {}",
+                config
+                    .temperature
+                    .map(|t| format!("{:.2}", t))
+                    .unwrap_or_else(|| "default".to_string())
+            );
+            if let Some(ref sp) = config.system_prompt {
+                println!("System Prompt     : {}", sp);
+            }
             println!("───────────────────────────────────────────────────────────");
             println!("{}", "GRATIS / ZERO-COST PROVIDERS:".bold().magenta());
             println!("1. Groq (Llama-3.3 70B) : Key: {} | Model: {}", mask_key(&config.groq_api_key), config.groq_model);
@@ -135,7 +146,7 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
                 println!("\nGunakan: lontar config language <kode>  (contoh: lontar config language id)");
             }
         }
-        ConfigCommands::Export { out, pin, copy } => {
+        ConfigCommands::Export { out, pin, copy, qr } => {
             let resolved_pin = resolve_pin(pin, true)?;
             let bundle = export_bundle_from_persisted_path(&Config::config_path(), &resolved_pin, "cli")?;
             if let Some(ref path) = out {
@@ -150,6 +161,17 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
             if copy {
                 let _ = lontar::tui::clipboard::copy_to_clipboard(&bundle);
                 println!("{} Teks paket `lontar1.` disalin ke clipboard.", "✔".green().bold());
+            }
+            if qr {
+                match render_qr_unicode(&bundle) {
+                    Ok(ascii_qr) => {
+                        println!("\n{}", "Pindai QR ini dari Lontar Android (Impor lontar1. -> Scan QR):".bold().cyan());
+                        println!("{}", ascii_qr);
+                    }
+                    Err(e) => {
+                        println!("{} QR tidak dapat ditampilkan: {}", "!".yellow().bold(), e);
+                    }
+                }
             }
             if out.is_none() {
                 println!("{}", bundle);

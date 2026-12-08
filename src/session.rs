@@ -108,6 +108,8 @@ pub struct Session {
     pub name: String,
     pub provider: String,
     pub model: String,
+    #[serde(default)]
+    pub pinned: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub messages: Vec<ChatMessage>,
@@ -119,6 +121,8 @@ pub struct SessionHeader {
     pub name: String,
     pub provider: String,
     pub model: String,
+    #[serde(default)]
+    pub pinned: bool,
     pub message_count: usize,
     pub updated_at: DateTime<Utc>,
 }
@@ -147,6 +151,7 @@ impl SessionStore {
             name: display_name,
             provider,
             model,
+            pinned: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             messages: Vec::new(),
@@ -315,6 +320,7 @@ impl SessionStore {
                                 name: session.name,
                                 provider: session.provider,
                                 model: session.model,
+                                pinned: session.pinned,
                                 message_count: session.messages.len(),
                                 updated_at: session.updated_at,
                             });
@@ -324,8 +330,32 @@ impl SessionStore {
             }
         }
 
-        headers.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        headers.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
         Ok(headers)
+    }
+
+    pub fn toggle_pin(id_or_prefix: &str) -> Result<Session> {
+        let mut session = Self::load(id_or_prefix)?;
+        session.pinned = !session.pinned;
+        session.updated_at = Utc::now();
+        Self::save(&session)?;
+        Ok(session)
+    }
+
+    pub fn rename(id_or_prefix: &str, new_name: &str) -> Result<Session> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Nama sesi baru tidak boleh kosong.");
+        }
+        let mut session = Self::load(id_or_prefix)?;
+        session.name = trimmed.to_string();
+        session.updated_at = Utc::now();
+        Self::save(&session)?;
+        Ok(session)
     }
 
     pub fn delete(id: &str) -> Result<()> {

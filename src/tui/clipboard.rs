@@ -94,6 +94,68 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
     }
 }
 
+/// Read an image (screenshot) from the OS clipboard and save it to a temporary PNG file.
+pub fn read_clipboard_image_to_temp() -> Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join("lontar-clipboard");
+    std::fs::create_dir_all(&dir)?;
+    let out_path = dir.join(format!("clip-{}.png", uuid::Uuid::new_v4()));
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(status) = Command::new("pngpaste").arg(&out_path).status() {
+            if status.success() && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                return Ok(out_path);
+            }
+        }
+        // Native macOS AppleScript fallback (no external binary required)
+        let escaped = out_path.display().to_string().replace('"', "\\\"");
+        let script = format!(
+            "try\nset imgData to the clipboard as «class PNGf»\nset outFile to open for access POSIX file \"{}\" with write permission\nset eof outFile to 0\nwrite imgData to outFile\nclose access outFile\non error errMsg\ntry\nclose access POSIX file \"{}\"\nend try\nerror errMsg\nend try",
+            escaped, escaped
+        );
+        if let Ok(status) = Command::new("osascript").args(["-e", &script]).status() {
+            if status.success() && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                return Ok(out_path);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let escaped = out_path.display().to_string().replace('\'', "''");
+        let ps = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -eq $img) {{ exit 1 }}; $img.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png)",
+            escaped
+        );
+        if let Ok(status) = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps])
+            .status()
+        {
+            if status.success() && out_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                return Ok(out_path);
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        for (cmd, args) in [
+            ("wl-paste", &["--type", "image/png"][..]),
+            ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"][..]),
+        ] {
+            if let Ok(output) = Command::new(cmd).args(args).output() {
+                if output.status.success() && !output.stdout.is_empty() {
+                    std::fs::write(&out_path, &output.stdout)?;
+                    return Ok(out_path);
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&out_path);
+    anyhow::bail!("Tidak ditemukan gambar PNG di clipboard sistem.")
+}
+
 pub fn open_url_in_browser(url: &str) -> Result<()> {
     let trimmed = url.trim();
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {

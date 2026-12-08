@@ -18,10 +18,15 @@ pub fn handle_session_command(action: &SessionCommands, config: &Config) -> Resu
             println!("{:<38} {:<24} {:<12} {:<10} {}", "ID", "NAMA", "PROVIDER", "PESAN", "TERAKHIR DIPERBARUI");
             println!("{}", "─".repeat(95).dimmed());
             for s in list {
+                let display_title = if s.pinned {
+                    format!("[PIN] {}", SessionStore::display_name(&s.name))
+                } else {
+                    SessionStore::display_name(&s.name).to_string()
+                };
                 println!(
                     "{:<38} {:<24} {:<12} {:<10} {}",
                     s.id.cyan(),
-                    s.name.bold(),
+                    display_title.bold(),
                     s.provider.green(),
                     s.message_count.to_string().yellow(),
                     s.updated_at.format("%Y-%m-%d %H:%M").to_string().dimmed()
@@ -73,6 +78,16 @@ pub fn handle_session_command(action: &SessionCommands, config: &Config) -> Resu
                 let _ = db.delete_session(id);
             }
             println!("{} Sesi '{}' berhasil dihapus.", "✔".green().bold(), id);
+        }
+        SessionCommands::Pin { id } => {
+            let sess = SessionStore::toggle_pin(id)?;
+            let status = if sess.pinned { "dipin ke atas" } else { "pin dilepas" };
+            println!("{} Sesi '{}' ({}) {}.", "✔".green().bold(), SessionStore::display_name(&sess.name), sess.id.cyan(), status);
+        }
+        SessionCommands::Rename { id, name } => {
+            let new_title = name.join(" ");
+            let sess = SessionStore::rename(id, &new_title)?;
+            println!("{} Sesi '{}' diubah namanya menjadi '{}'.", "✔".green().bold(), sess.id.cyan(), sess.name.bold());
         }
         SessionCommands::Export { id, output } => {
             let sess = SessionStore::load(id)?;

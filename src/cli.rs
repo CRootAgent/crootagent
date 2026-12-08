@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 #[command(
     name = "lontar",
     author = "Ahmad Zakky Nurfauzan (NPM 714250028) & Izat Ibrahimovic Irawan (NPM 714250024)",
-    version = "3.3",
+    version = "4.0",
     about = "Ultra-lightweight CLI AI Agent with NotebookLM document integration, universal free LLM routing, and OpenCode-inspired terminal UX",
     long_about = "LONTAR CLI is an ultra-lightweight, resilient AI Agent built in Rust.\nFeatures deep document grounding (NotebookLM-in-terminal), instant access to universal free LLMs (Groq, Gemini, DeepSeek, OpenRouter, GitHub Models, SambaNova, Mistral, Ollama) with auto-failover, and OpenCode-inspired terminal UI."
 )]
@@ -92,6 +92,19 @@ pub enum Commands {
 
     /// Inspect, preview, process, and generate media (image, audio, video)
     Media(MediaArgs),
+
+    /// Run local environment diagnostics (config, providers, SQLite, ffmpeg, LONTAR.md)
+    Doctor,
+
+    /// Check for new Lontar CLI releases on GitHub and show update instructions
+    Update(UpdateArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct UpdateArgs {
+    /// Only check for updates without printing install commands
+    #[arg(long)]
+    pub check: bool,
 }
 
 #[derive(Args, Debug)]
@@ -136,6 +149,19 @@ pub enum SessionCommands {
         /// Session ID
         id: String,
     },
+    /// Toggle pin status on a session (keeps pinned sessions on top)
+    Pin {
+        /// Session ID or name prefix
+        id: String,
+    },
+    /// Rename an existing session
+    Rename {
+        /// Session ID or name prefix
+        id: String,
+        /// New session title
+        #[arg(required = true)]
+        name: Vec<String>,
+    },
     /// Export session history as Markdown
     Export {
         /// Session ID
@@ -178,6 +204,9 @@ pub enum ConfigCommands {
         /// Copy generated bundle string to clipboard
         #[arg(long)]
         copy: bool,
+        /// Render a scannable Unicode QR code in the terminal for Android import
+        #[arg(long)]
+        qr: bool,
     },
     /// Import API keys & endpoints from a lontar1. text bundle or .lontar file
     Import {

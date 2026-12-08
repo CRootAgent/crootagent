@@ -2,6 +2,7 @@ pub mod auth;
 pub mod config;
 pub mod context;
 pub mod db;
+pub mod doctor;
 pub mod media;
 pub mod repl;
 pub mod session;

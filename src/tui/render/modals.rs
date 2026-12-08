@@ -427,7 +427,8 @@ pub(crate) fn render_sessions_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
 
             let check_mark = if is_checked { "[✓] " } else { "[ ] " };
             let bullet = if is_active { "● " } else { "  " };
-            let display_title = SessionStore::display_name(&sess.name);
+            let pin_tag = if sess.pinned { "[PIN] " } else { "" };
+            let display_title = format!("{}{}", pin_tag, SessionStore::display_name(&sess.name));
             let is_placeholder = SessionStore::is_unnamed_or_code(&sess.name);
 
             let time_str = if sess.updated_at.date_naive() == now.date_naive() {
@@ -441,7 +442,7 @@ pub(crate) fn render_sessions_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
             let right_chars = right_meta.chars().count();
             let prefix_chars = check_mark.chars().count() + bullet.chars().count();
             let max_title_w = item_width.saturating_sub(prefix_chars + right_chars + 4);
-            let shown_title = truncate_text(display_title, max_title_w.max(8));
+            let shown_title = truncate_text(&display_title, max_title_w.max(8));
             let title_chars = shown_title.chars().count();
             let pad = item_width.saturating_sub(prefix_chars + title_chars + right_chars + 2);
 

@@ -112,6 +112,14 @@ async fn main() -> Result<()> {
             commands::media::handle_media_command(&args.action, &cli, &config).await?;
             return Ok(());
         }
+        Some(Commands::Doctor) => {
+            commands::doctor::handle_doctor_command(&config)?;
+            return Ok(());
+        }
+        Some(Commands::Update(args)) => {
+            commands::doctor::handle_update_command(args.check).await?;
+            return Ok(());
+        }
         Some(Commands::Models) => {
             commands::print_supported_models(&config);
             return Ok(());

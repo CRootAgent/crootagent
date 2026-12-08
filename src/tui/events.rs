@@ -19,10 +19,11 @@ use crate::db::Database;
 use crate::document::DocumentEngine;
 use crate::i18n::UiLang;
 use crate::media::{MediaEngine, MediaKind};
-use crate::session::Session;
+use crate::session::{Session, SessionStore};
 use crate::skills;
+use crate::sync::render_qr_unicode;
 
-use super::clipboard::{copy_to_clipboard, open_url_in_browser, truncate_text};
+use super::clipboard::{copy_to_clipboard, open_url_in_browser, read_clipboard_image_to_temp, truncate_text};
 use super::guide::{format_api_error, get_provider_guide};
 use super::render::ui;
 use super::state::{
@@ -1044,6 +1045,27 @@ pub async fn run_tui_with_media(
                                         let prov = app.active_provider.clone();
                                         active_task = Some(spawn_fetch_models_task(task_tx.clone(), &mut app, &prov));
                                     }
+                                    "paste_image" => {
+                                        match read_clipboard_image_to_temp() {
+                                            Ok(img_path) => match app.attach_media_path(&img_path) {
+                                                Ok(att) => app.set_clipboard_notice(format!("✔ Screenshot clipboard: {}", att.path)),
+                                                Err(e) => app.set_clipboard_notice(format!("Gagal lampirkan screenshot: {}", e)),
+                                            },
+                                            Err(e) => app.set_clipboard_notice(format!("{}", e)),
+                                        }
+                                    }
+                                    "pin_session" => {
+                                        app.session.pinned = !app.session.pinned;
+                                        let _ = SessionStore::save(&app.session);
+                                        let label = if app.session.pinned { "Sesi dipin ke atas" } else { "Pin sesi dilepas" };
+                                        app.set_clipboard_notice(format!("✔ {}", label));
+                                    }
+                                    "export_session" => {
+                                        match SessionStore::export_markdown(&app.session, None) {
+                                            Ok(path) => app.set_clipboard_notice(format!("✔ Sesi diekspor ke {}", path.display())),
+                                            Err(e) => app.set_clipboard_notice(format!("Gagal ekspor sesi: {}", e)),
+                                        }
+                                    }
                                     _ => {}
                                 }
                             }
@@ -1647,6 +1669,15 @@ pub async fn run_tui_with_media(
                             }
                         } else {
                             app.copy_last_assistant_reply();
+                        }
+                    }
+                    (KeyModifiers::CONTROL, KeyCode::Char('v')) => {
+                        match read_clipboard_image_to_temp() {
+                            Ok(img_path) => match app.attach_media_path(&img_path) {
+                                Ok(att) => app.set_clipboard_notice(format!("✔ Screenshot clipboard dilampirkan ({})", att.path)),
+                                Err(e) => app.set_clipboard_notice(format!("Gagal lampirkan screenshot: {}", e)),
+                            },
+                            Err(e) => app.set_clipboard_notice(format!("{}", e)),
                         }
                     }
                     // Tab autocompletes @file, /command, or switches MODE
@@ -2316,11 +2347,15 @@ pub async fn run_tui_with_media(
                                             let file_note = out_path
                                                 .map(|p| format!("\n• Tersimpan di file: `{}`", p.display()))
                                                 .unwrap_or_default();
+                                            let qr_block = match render_qr_unicode(&bundle) {
+                                                Ok(qr) => format!("\n\n**QR Code (pindai dari Lontar Android):**\n```\n{}\n```", qr),
+                                                Err(_) => "\n• (Paket terlalu panjang untuk QR; gunakan teks `lontar1.` atau berkas `.lontar`.)".to_string(),
+                                            };
                                             (
                                                 "System".to_string(),
                                                 format!(
-                                                    "✔ Paket kunci `lontar1.` berhasil dibuat & disalin ke clipboard!{}\n\n`{}`\n\n💡 Gunakan string ini + PIN yang sama di Lontar Web atau Lontar Android.",
-                                                    file_note, bundle
+                                                    "✔ Paket kunci `lontar1.` berhasil dibuat & disalin ke clipboard!{}\n\n`{}`{}\n\n💡 Gunakan string/QR ini + PIN yang sama di Lontar Web atau Lontar Android.",
+                                                    file_note, bundle, qr_block
                                                 ),
                                             )
                                         }
@@ -2330,6 +2365,78 @@ pub async fn run_tui_with_media(
                                 app.messages.push(ChatMessageItem {
                                     sender,
                                     text,
+                                    reasoning: None,
+                                    tokens: None,
+                                    mode_name: app.mode.name().to_string(),
+                                    mode_color: app.mode.color(),
+                                    model_info: format!("{} {}", app.active_model, app.active_provider),
+                                });
+                                app.scroll_to_bottom();
+                            } else if trimmed == "/pin" {
+                                app.session.pinned = !app.session.pinned;
+                                let _ = SessionStore::save(&app.session);
+                                let status_txt = if app.session.pinned {
+                                    "✔ Sesi aktif berhasil dipin ke paling atas daftar sesi."
+                                } else {
+                                    "✔ Pin pada sesi aktif dilepas."
+                                };
+                                app.messages.push(ChatMessageItem {
+                                    sender: "System".to_string(),
+                                    text: status_txt.to_string(),
+                                    reasoning: None,
+                                    tokens: None,
+                                    mode_name: app.mode.name().to_string(),
+                                    mode_color: app.mode.color(),
+                                    model_info: format!("{} {}", app.active_model, app.active_provider),
+                                });
+                                app.scroll_to_bottom();
+                            } else if trimmed == "/rename" || trimmed.starts_with("/rename ") {
+                                let new_name = trimmed.trim_start_matches("/rename").trim();
+                                let (sender, msg_text) = if new_name.is_empty() {
+                                    ("System".to_string(), "Format: `/rename <judul_sesi_baru>`".to_string())
+                                } else {
+                                    app.session.name = new_name.to_string();
+                                    let _ = SessionStore::save(&app.session);
+                                    ("System".to_string(), format!("✔ Judul sesi diubah menjadi **{}**.", new_name))
+                                };
+                                app.messages.push(ChatMessageItem {
+                                    sender,
+                                    text: msg_text,
+                                    reasoning: None,
+                                    tokens: None,
+                                    mode_name: app.mode.name().to_string(),
+                                    mode_color: app.mode.color(),
+                                    model_info: format!("{} {}", app.active_model, app.active_provider),
+                                });
+                                app.scroll_to_bottom();
+                            } else if trimmed == "/export" || trimmed.starts_with("/export ") {
+                                let out_arg = trimmed.trim_start_matches("/export").trim();
+                                let opt_out = if out_arg.is_empty() { None } else { Some(out_arg.to_string()) };
+                                let (sender, msg_text) = match SessionStore::export_markdown(&app.session, opt_out) {
+                                    Ok(path) => ("System".to_string(), format!("✔ Sesi berhasil diekspor ke `{}`.", path.display())),
+                                    Err(e) => ("Error".to_string(), format!("Gagal mengekspor sesi: {:#}", e)),
+                                };
+                                app.messages.push(ChatMessageItem {
+                                    sender,
+                                    text: msg_text,
+                                    reasoning: None,
+                                    tokens: None,
+                                    mode_name: app.mode.name().to_string(),
+                                    mode_color: app.mode.color(),
+                                    model_info: format!("{} {}", app.active_model, app.active_provider),
+                                });
+                                app.scroll_to_bottom();
+                            } else if trimmed == "/paste-image" || trimmed == "/paste" {
+                                let (sender, msg_text) = match read_clipboard_image_to_temp() {
+                                    Ok(img_path) => match app.attach_media_path(&img_path) {
+                                        Ok(att) => ("System".to_string(), format!("✔ Screenshot clipboard dilampirkan: {}", att.path)),
+                                        Err(e) => ("Error".to_string(), format!("Gagal melampirkan screenshot: {}", e)),
+                                    },
+                                    Err(e) => ("Error".to_string(), format!("{}", e)),
+                                };
+                                app.messages.push(ChatMessageItem {
+                                    sender,
+                                    text: msg_text,
                                     reasoning: None,
                                     tokens: None,
                                     mode_name: app.mode.name().to_string(),

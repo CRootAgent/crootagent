@@ -127,6 +127,8 @@ pub struct Config {
     pub compact_threshold_tokens: usize,
     pub sandbox_shell: bool,
     pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
     pub language: Option<String>,
 
     // Groq (Free fast inference)
@@ -240,6 +242,7 @@ impl Default for Config {
             compact_threshold_tokens: default_compact_threshold_tokens(),
             sandbox_shell: std::env::var("LONTAR_SANDBOX").ok().as_deref() == Some("1"),
             system_prompt: None,
+            temperature: None,
             language: std::env::var("LONTAR_LANG").ok().filter(|s| crate::i18n::UiLang::from_code(s).is_some()),
 
             groq_api_key: std::env::var("GROQ_API_KEY").ok(),
@@ -305,6 +308,7 @@ impl Config {
             compact_threshold_tokens: default_compact_threshold_tokens(),
             sandbox_shell: false,
             system_prompt: None,
+            temperature: None,
             language: None,
 
             groq_api_key: None,
@@ -1053,6 +1057,26 @@ impl Config {
             }
             "sandbox_shell" => {
                 self.sandbox_shell = matches!(trimmed.to_lowercase().as_str(), "true" | "1" | "on" | "yes");
+            }
+            "system_prompt" => {
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("default") {
+                    self.system_prompt = None;
+                } else {
+                    self.system_prompt = Some(trimmed.to_string());
+                }
+            }
+            "temperature" | "temp" => {
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("default") {
+                    self.temperature = None;
+                } else {
+                    let t = trimmed.parse::<f32>().map_err(|_| {
+                        anyhow::anyhow!("Temperature '{}' tidak valid. Gunakan angka 0.0 sampai 2.0.", trimmed)
+                    })?;
+                    if !(0.0..=2.0).contains(&t) {
+                        anyhow::bail!("Temperature harus berada di rentang 0.0 sampai 2.0.");
+                    }
+                    self.temperature = Some(t);
+                }
             }
             "language" | "lang" | "bahasa" => {
                 if trimmed.is_empty() {

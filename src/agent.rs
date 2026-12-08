@@ -429,6 +429,13 @@ impl Agent {
         let lang = config.effective_language();
         let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let cwd = cwd_path.display().to_string();
+        let custom_system_block = config
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\n\nInstruksi Tambahan Pengguna:\n{}", s))
+            .unwrap_or_default();
         let project_instructions_block = Self::load_project_instructions(&cwd_path)
             .map(|(file_name, body)| {
                 format!(
@@ -465,11 +472,12 @@ Prinsip Penalaran & Eksekusi (WAJIB diikuti):
 7. Saat merujuk konteks dokumen grounded (`NotebookLM`), sebutkan sumber chunk secara akurat tanpa mengarang fakta di luar isi dokumen.
 
 Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<nama>` atau `/skill <nama>`):
-{}{}"#,
+{}{}{}"#,
             cwd,
             lang.ai_reply_directive(),
             skill_list.join("\n"),
-            project_instructions_block
+            project_instructions_block,
+            custom_system_block
         )
     }
 

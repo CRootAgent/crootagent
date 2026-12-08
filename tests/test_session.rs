@@ -36,6 +36,7 @@ fn test_session_serialization() {
         name: "Test Session".to_string(),
         provider: "groq".to_string(),
         model: "llama-3.3-70b-versatile".to_string(),
+        pinned: false,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
         messages: Vec::new(),

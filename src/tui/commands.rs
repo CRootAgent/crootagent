@@ -22,6 +22,9 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem { group: "Skills & Web", name: "MCP Servers status & tools", shortcut: "/mcp", action: "mcp_sync" },
     PaletteItem { group: "NotebookLM", name: "Ingest document", shortcut: "/context add", action: "context_add" },
     PaletteItem { group: "Media & Dokumen", name: "Unggah / lampirkan berkas (dokumen, foto, video, audio)", shortcut: "/attach", action: "unified_attach" },
+    PaletteItem { group: "Media & Dokumen", name: "Tempel screenshot dari clipboard", shortcut: "ctrl+v", action: "paste_image" },
+    PaletteItem { group: "Suggested", name: "Pin / lepas pin sesi aktif", shortcut: "/pin", action: "pin_session" },
+    PaletteItem { group: "Suggested", name: "Ekspor sesi aktif ke Markdown", shortcut: "/export", action: "export_session" },
     PaletteItem { group: "NotebookLM", name: "Compact context window", shortcut: "/compact", action: "compact_ctx" },
     PaletteItem { group: "NotebookLM", name: "Inspect sources & tasks", shortcut: "ctrl+t", action: "sources" },
     PaletteItem { group: "Media & Video", name: "Media Inspector & Preview", shortcut: "ctrl+g", action: "media_ui" },
@@ -80,6 +83,26 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         name: "/edit",
         description: "Muat kembali prompt user terakhir ke kotak input untuk diedit",
         example: "/edit",
+    },
+    SlashCommandDef {
+        name: "/pin",
+        description: "Pin atau lepas pin sesi aktif agar selalu tampil di paling atas",
+        example: "/pin",
+    },
+    SlashCommandDef {
+        name: "/rename",
+        description: "Ubah judul sesi aktif",
+        example: "/rename <judul_baru>",
+    },
+    SlashCommandDef {
+        name: "/export",
+        description: "Ekspor riwayat percakapan sesi aktif ke berkas Markdown (.md)",
+        example: "/export [path.md]",
+    },
+    SlashCommandDef {
+        name: "/paste-image",
+        description: "Tempel screenshot gambar dari clipboard OS sebagai lampiran (Ctrl+V)",
+        example: "/paste-image",
     },
     SlashCommandDef {
         name: "/attach",
