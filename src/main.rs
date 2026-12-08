@@ -2,7 +2,7 @@ mod commands;
 
 use anyhow::Result;
 use clap::Parser;
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 
 use lontar::cli::{Cli, Commands, ConfigCommands};
 use lontar::config::Config;
@@ -47,6 +47,33 @@ fn prompt_first_run_language_if_unset(config: &mut Config, skip_prompt: bool) {
 
     let _ = config.set_value("language", chosen.code());
     println!("✔ Bahasa disimpan: {} ({})\n", chosen.menu_label(), chosen.code());
+}
+
+fn read_piped_stdin() -> Option<String> {
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    const MAX_STDIN_BYTES: u64 = 256 * 1024;
+    let mut buf = String::new();
+    let stdin = std::io::stdin();
+    let mut limited = stdin.lock().take(MAX_STDIN_BYTES);
+    if limited.read_to_string(&mut buf).is_err() {
+        return None;
+    }
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn combine_prompt_with_stdin(prompt: &str, piped: Option<String>) -> String {
+    match (prompt.trim(), piped) {
+        ("", Some(stdin_text)) => stdin_text,
+        (p, Some(stdin_text)) => format!("{}\n\n[Input Stdin]:\n```\n{}\n```", p, stdin_text),
+        (p, None) => p.to_string(),
+    }
 }
 
 #[tokio::main]
@@ -114,7 +141,7 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Some(Commands::Run(args)) => {
-            let prompt = args.prompt.join(" ");
+            let prompt = combine_prompt_with_stdin(&args.prompt.join(" "), read_piped_stdin());
             commands::repl::run_single_task(&prompt, &cli, &config).await?;
             return Ok(());
         }
@@ -133,8 +160,9 @@ async fn main() -> Result<()> {
         None => {}
     }
 
-    if !cli.prompt.is_empty() {
-        let prompt = cli.prompt.join(" ");
+    let piped_stdin = read_piped_stdin();
+    if !cli.prompt.is_empty() || piped_stdin.is_some() {
+        let prompt = combine_prompt_with_stdin(&cli.prompt.join(" "), piped_stdin);
         commands::repl::run_single_task(&prompt, &cli, &config).await?;
         return Ok(());
     }

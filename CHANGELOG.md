@@ -1,5 +1,12 @@
 # Changelog Lontar CLI
 
+## v3.3
+
+### Fitur Baru (Wave 2: Kualitas Baca, Instruksi Proyek & Scripting)
+- **Syntax highlighting kode & tombol `[Salin]` per blok di TUI:** Blok kode Markdown kini diwarnai otomatis sesuai bahasa (Rust, JS/TS, Python, Kotlin, SQL, JSON, Bash, Diff, dll.) dan memiliki tombol klik `[Salin]` langsung pada bingkai atas setiap blok kode.
+- **Instruksi proyek otomatis (`LONTAR.md` / `AGENTS.md`) & `.lontarignore`:** Agen otomatis memuat panduan proyek dari `LONTAR.md` (atau `.lontar/LONTAR.md` / `AGENTS.md`) ke system prompt, dan pencarian file/grep kini menghormati aturan `.lontarignore` selain `.gitignore`.
+- **Mode piping stdin & output skrip (`--json` / `--quiet`):** Mendukung pipa shell seperti `cat error.log | lontar "jelaskan error ini" --json` atau `echo "ringkas" | lontar -q` untuk otomasi CI dan skrip terminal.
+
 ## v3.2
 
 ### Fitur Baru & Peningkatan Kenyamanan

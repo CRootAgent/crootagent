@@ -79,8 +79,13 @@ impl GitignoreMatcher {
     }
 
     pub fn load_dir(&mut self, dir: &Path) {
-        let gitignore = dir.join(".gitignore");
-        let Ok(content) = fs::read_to_string(&gitignore) else {
+        self.load_ignore_file(dir, ".gitignore");
+        self.load_ignore_file(dir, ".lontarignore");
+    }
+
+    fn load_ignore_file(&mut self, dir: &Path, filename: &str) {
+        let ignore_path = dir.join(filename);
+        let Ok(content) = fs::read_to_string(&ignore_path) else {
             return;
         };
         for raw in content.lines() {
@@ -151,5 +156,24 @@ impl GitignoreMatcher {
             }
         }
         ignored
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn loads_lontarignore_and_supports_negation() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
+        fs::write(dir.path().join(".lontarignore"), "secrets/\n!important.log\n").unwrap();
+
+        let matcher = GitignoreMatcher::from_root(dir.path());
+        assert!(matcher.is_ignored(&dir.path().join("debug.log"), false));
+        assert!(!matcher.is_ignored(&dir.path().join("important.log"), false));
+        assert!(matcher.is_ignored(&dir.path().join("secrets"), true));
+        assert!(!matcher.is_ignored(&dir.path().join("src/main.rs"), false));
     }
 }

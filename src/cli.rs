@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 #[command(
     name = "lontar",
     author = "Ahmad Zakky Nurfauzan (NPM 714250028) & Izat Ibrahimovic Irawan (NPM 714250024)",
-    version = "3.2",
+    version = "3.3",
     about = "Ultra-lightweight CLI AI Agent with NotebookLM document integration, universal free LLM routing, and OpenCode-inspired terminal UX",
     long_about = "LONTAR CLI is an ultra-lightweight, resilient AI Agent built in Rust.\nFeatures deep document grounding (NotebookLM-in-terminal), instant access to universal free LLMs (Groq, Gemini, DeepSeek, OpenRouter, GitHub Models, SambaNova, Mistral, Ollama) with auto-failover, and OpenCode-inspired terminal UI."
 )]
@@ -35,6 +35,14 @@ pub struct Cli {
     /// Attach media files (image, audio, video) to the prompt
     #[arg(long = "media", value_name = "PATH", global = true)]
     pub media: Vec<String>,
+
+    /// Output structured JSON response for scripts and CI pipelines (implies quiet one-shot mode)
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Suppress banners and status chrome; print only the final answer
+    #[arg(short = 'q', long, global = true)]
+    pub quiet: bool,
 
     /// One-shot prompt to execute without entering interactive mode
     #[arg(trailing_var_arg = true)]
@@ -421,4 +429,17 @@ pub enum MediaCommands {
     },
     /// List media assets registered in the active session
     List,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_json_and_quiet_scripting_flags() {
+        let parsed = Cli::try_parse_from(["lontar", "--json", "-q", "jelaskan", "log"]).unwrap();
+        assert!(parsed.json);
+        assert!(parsed.quiet);
+        assert_eq!(parsed.prompt, vec!["jelaskan", "log"]);
+    }
 }

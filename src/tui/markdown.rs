@@ -598,6 +598,204 @@ fn rich_line_plain(s: &str, style: Style) -> Vec<RichSpan> {
     }]
 }
 
+fn highlight_code_line(line: &str, lang: &str) -> Vec<RichSpan> {
+    let l = lang.trim().to_ascii_lowercase();
+    let plain_style = Style::default().fg(Color::Rgb(226, 230, 238));
+    let kw_style = Style::default().fg(ACCENT_ORANGE).add_modifier(Modifier::BOLD);
+    let str_style = Style::default().fg(Color::Rgb(134, 239, 172));
+    let num_style = Style::default().fg(Color::Rgb(251, 191, 36));
+    let com_style = Style::default().fg(Color::Rgb(138, 146, 162)).add_modifier(Modifier::ITALIC);
+    let type_style = Style::default().fg(Color::Rgb(229, 199, 156));
+    let fn_style = Style::default().fg(Color::Rgb(125, 211, 252));
+    let attr_style = Style::default().fg(Color::Rgb(196, 181, 253));
+
+    if l == "diff" || l == "patch" {
+        let style = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+            fn_style.add_modifier(Modifier::BOLD)
+        } else if line.starts_with('+') {
+            Style::default().fg(Color::Rgb(74, 222, 128))
+        } else if line.starts_with('-') {
+            Style::default().fg(Color::Rgb(248, 113, 113))
+        } else {
+            plain_style
+        };
+        return vec![RichSpan {
+            text: line.to_string(),
+            style,
+            action: None,
+        }];
+    }
+
+    let is_hash_comment = matches!(
+        l.as_str(),
+        "python" | "py" | "bash" | "sh" | "zsh" | "shell" | "yaml" | "yml" | "toml" | "ruby" | "rb"
+    );
+    let is_sql = matches!(l.as_str(), "sql" | "postgres" | "sqlite" | "mysql");
+    let is_json = matches!(l.as_str(), "json" | "jsonc");
+    let is_rust = matches!(l.as_str(), "rust" | "rs");
+
+    let push = |out: &mut Vec<RichSpan>, text: &str, style: Style| {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.style == style && last.action.is_none() {
+                last.text.push_str(text);
+                return;
+            }
+        }
+        out.push(RichSpan {
+            text: text.to_string(),
+            style,
+            action: None,
+        });
+    };
+
+    let chars: Vec<char> = line.chars().collect();
+    let len = chars.len();
+    let mut out: Vec<RichSpan> = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+
+        if (!is_hash_comment && !is_sql && ch == '/' && next == Some('/'))
+            || (is_hash_comment && ch == '#')
+            || (is_sql && ch == '-' && next == Some('-'))
+        {
+            let rest: String = chars[i..].iter().collect();
+            push(&mut out, &rest, com_style);
+            break;
+        }
+
+        if ch == '"' || ch == '\'' || (ch == '`' && !is_rust) {
+            if is_rust && ch == '\'' && next.map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false) && chars.get(i + 2) != Some(&'\'') {
+                let mut end = i + 2;
+                while end < len && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+                    end += 1;
+                }
+                let tok: String = chars[i..end].iter().collect();
+                push(&mut out, &tok, type_style);
+                i = end;
+                continue;
+            }
+            let quote = ch;
+            let mut end = i + 1;
+            while end < len {
+                if chars[end] == '\\' {
+                    end = (end + 2).min(len);
+                    continue;
+                }
+                if chars[end] == quote {
+                    end += 1;
+                    break;
+                }
+                end += 1;
+            }
+            let tok: String = chars[i..end].iter().collect();
+            let style = if is_json && quote == '"' {
+                let mut look = end;
+                while look < len && chars[look].is_whitespace() {
+                    look += 1;
+                }
+                if chars.get(look) == Some(&':') { attr_style } else { str_style }
+            } else {
+                str_style
+            };
+            push(&mut out, &tok, style);
+            i = end;
+            continue;
+        }
+
+        if ch == '@' && next.map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false) {
+            let mut end = i + 2;
+            while end < len && (chars[end].is_ascii_alphanumeric() || chars[end] == '_' || chars[end] == '.') {
+                end += 1;
+            }
+            let tok: String = chars[i..end].iter().collect();
+            push(&mut out, &tok, attr_style);
+            i = end;
+            continue;
+        }
+
+        if ch.is_ascii_digit()
+            && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_'))
+        {
+            let mut end = i + 1;
+            while end < len && (chars[end].is_ascii_hexdigit() || matches!(chars[end], '.' | '_' | 'x' | 'b' | 'X' | 'B')) {
+                end += 1;
+            }
+            let tok: String = chars[i..end].iter().collect();
+            push(&mut out, &tok, num_style);
+            i = end;
+            continue;
+        }
+
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let mut end = i + 1;
+            while end < len && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+                end += 1;
+            }
+            let word: String = chars[i..end].iter().collect();
+            let is_kw = if is_json {
+                matches!(word.as_str(), "true" | "false" | "null")
+            } else if is_sql {
+                matches!(
+                    word.to_ascii_uppercase().as_str(),
+                    "SELECT" | "FROM" | "WHERE" | "INSERT" | "INTO" | "VALUES" | "UPDATE" | "SET"
+                        | "DELETE" | "CREATE" | "TABLE" | "JOIN" | "LEFT" | "RIGHT" | "INNER" | "ON"
+                        | "AS" | "AND" | "OR" | "NOT" | "NULL" | "ORDER" | "BY" | "GROUP" | "LIMIT"
+                )
+            } else {
+                matches!(
+                    word.as_str(),
+                    "fn" | "let" | "mut" | "pub" | "struct" | "enum" | "impl" | "trait" | "use"
+                        | "mod" | "match" | "if" | "else" | "for" | "while" | "loop" | "return"
+                        | "async" | "await" | "const" | "static" | "type" | "where" | "crate"
+                        | "self" | "Self" | "true" | "false" | "None" | "Some" | "Ok" | "Err"
+                        | "function" | "var" | "class" | "import" | "export" | "from" | "default"
+                        | "try" | "catch" | "finally" | "throw" | "new" | "null" | "undefined"
+                        | "def" | "elif" | "except" | "pass" | "with" | "yield" | "lambda" | "True"
+                        | "False" | "fun" | "val" | "object" | "data" | "sealed" | "override"
+                        | "suspend" | "when" | "package" | "public" | "private" | "protected"
+                        | "void" | "int" | "bool" | "interface" | "extends" | "implements" | "in"
+                )
+            };
+
+            if is_kw {
+                push(&mut out, &word, kw_style);
+            } else if is_rust && chars.get(end) == Some(&'!') {
+                let mut macro_tok = word;
+                macro_tok.push('!');
+                push(&mut out, &macro_tok, fn_style);
+                end += 1;
+            } else if chars.get(end) == Some(&'(') {
+                push(&mut out, &word, fn_style);
+            } else if word.len() > 1 && word.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+                push(&mut out, &word, type_style);
+            } else {
+                push(&mut out, &word, plain_style);
+            }
+            i = end;
+            continue;
+        }
+
+        let s = ch.to_string();
+        push(&mut out, &s, plain_style);
+        i += 1;
+    }
+
+    if out.is_empty() {
+        out.push(RichSpan {
+            text: String::new(),
+            style: plain_style,
+            action: None,
+        });
+    }
+    out
+}
+
 pub fn render_assistant_markdown_rich(
     text: &str,
     mode_color: Color,
@@ -607,6 +805,7 @@ pub fn render_assistant_markdown_rich(
     let raw_lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
     let mut in_code_block = false;
+    let mut code_lang = String::new();
 
     while i < raw_lines.len() {
         let line = raw_lines[i];
@@ -617,17 +816,32 @@ pub fn render_assistant_markdown_rich(
             in_code_block = !in_code_block;
             let lang = trimmed.trim_start_matches('`').trim();
             if in_code_block {
+                code_lang = lang.to_string();
                 let title = if lang.is_empty() { "code".to_string() } else { lang.to_string() };
-                let bar_len = max_width.saturating_sub(title.len() + 10).min(50);
+                // Look ahead to collect the code block body so [Salin] copies only this block.
+                let mut block_lines = Vec::new();
+                let mut look = i + 1;
+                while look < raw_lines.len() && !raw_lines[look].trim().starts_with("```") {
+                    block_lines.push(raw_lines[look]);
+                    look += 1;
+                }
+                let code_body = block_lines.join("\n");
+                let bar_len = max_width.saturating_sub(title.chars().count() + 19).min(42).max(4);
                 lines_out.push(vec![
                     RichSpan { text: "   ".to_string(), style: Style::default(), action: None },
                     RichSpan {
-                        text: format!("┌─ {} {}", title, "─".repeat(bar_len)),
+                        text: format!("┌─ {} {} ", title, "─".repeat(bar_len)),
                         style: Style::default().fg(BORDER_SUBTLE),
                         action: None,
                     },
+                    RichSpan {
+                        text: "[Salin]".to_string(),
+                        style: Style::default().fg(ACCENT_ORANGE).add_modifier(Modifier::BOLD),
+                        action: Some(ClickAction::CopyText(code_body, "Blok kode")),
+                    },
                 ]);
             } else {
+                code_lang.clear();
                 let bar_len = max_width.saturating_sub(6).min(56);
                 lines_out.push(vec![
                     RichSpan { text: "   ".to_string(), style: Style::default(), action: None },
@@ -644,15 +858,12 @@ pub fn render_assistant_markdown_rich(
         }
 
         if in_code_block {
-            lines_out.push(vec![
+            let mut row = vec![
                 RichSpan { text: "   ".to_string(), style: Style::default(), action: None },
                 RichSpan { text: "│ ".to_string(), style: Style::default().fg(BORDER_SUBTLE), action: None },
-                RichSpan {
-                    text: line.to_string(),
-                    style: Style::default().fg(Color::Rgb(220, 225, 235)),
-                    action: None,
-                },
-            ]);
+            ];
+            row.extend(highlight_code_line(line, &code_lang));
+            lines_out.push(row);
             i += 1;
             continue;
         }
@@ -912,5 +1123,32 @@ pub(crate) fn wrap_rich_spans_to_width(spans: Vec<RichSpan>, max_width: usize) -
     }
 
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_blocks_highlight_syntax_and_expose_clickable_copy_action() {
+        let md = "Contoh:\n```rust\npub fn main() {\n    println!(\"Halo\", 42);\n}\n```";
+        let rows = render_assistant_markdown_rich(md, ACCENT_ORANGE, 80);
+
+        let copy_action = rows.iter().flatten().find_map(|sp| sp.action.clone());
+        assert_eq!(
+            copy_action,
+            Some(ClickAction::CopyText(
+                "pub fn main() {\n    println!(\"Halo\", 42);\n}".to_string(),
+                "Blok kode",
+            ))
+        );
+
+        let highlighted = highlight_code_line("pub fn main() { let x = 42; // ok }", "rust");
+        let joined: String = highlighted.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, "pub fn main() { let x = 42; // ok }");
+        assert!(highlighted.iter().any(|s| s.text == "pub" && s.style.fg == Some(ACCENT_ORANGE)));
+        assert!(highlighted.iter().any(|s| s.text == "42" && s.style.fg == Some(Color::Rgb(251, 191, 36))));
+        assert!(highlighted.iter().any(|s| s.text.contains("// ok")));
+    }
 }
 

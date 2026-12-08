@@ -27,22 +27,60 @@ pub async fn run_single_task(prompt: &str, cli: &Cli, config: &Config) -> Result
     } else {
         config.first_configured_provider().unwrap_or_else(|| requested.to_string())
     };
+    let quiet_mode = cli.quiet || cli.json;
     let router = LlmRouter::new(&fallback_prov, cli.model.as_deref(), config)?;
     let tools = ToolRegistry::new();
-    let mut agent = Agent::new(Arc::new(router), tools, config.clone(), cli.yes);
+    let mut agent = Agent::with_options(Arc::new(router), tools, config.clone(), cli.yes, quiet_mode);
     if !config.mcp_servers.is_empty() {
         agent.sync_mcp_tools().await;
     }
     let attachments = build_media_attachments_from_paths(&cli.media)?;
 
-    println!("{}", format!("🚀 Menjalankan task: '{}'", prompt).bold());
-    let _ = agent.step_with_attachments(&mut session, prompt, attachments, "build").await?;
+    if !quiet_mode {
+        println!("{}", format!("🚀 Menjalankan task: '{}'", prompt).bold());
+    }
+    let started = Instant::now();
+    let outcome = agent.step_with_attachments(&mut session, prompt, attachments, "build").await?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    let final_provider = outcome
+        .failover
+        .as_ref()
+        .map(|f| f.to_provider.clone())
+        .unwrap_or_else(|| fallback_prov.clone());
+    let final_model = if outcome.model_used.trim().is_empty() {
+        cli.model
+            .clone()
+            .unwrap_or_else(|| config.get_model(&final_provider))
+    } else {
+        outcome.model_used.clone()
+    };
+
+    if cli.json {
+        let usage_json = outcome.usage.as_ref().map(|u| {
+            serde_json::json!({
+                "prompt_tokens": u.prompt_tokens,
+                "completion_tokens": u.completion_tokens,
+                "total_tokens": u.total_tokens,
+            })
+        });
+        let payload = serde_json::json!({
+            "response": outcome.reply,
+            "reasoning": outcome.reasoning,
+            "provider": final_provider,
+            "model": final_model,
+            "session_id": session.id,
+            "duration_ms": duration_ms,
+            "failover_from": outcome.failover.as_ref().map(|f| f.from_provider.clone()),
+            "usage": usage_json,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else if cli.quiet {
+        println!("{}", outcome.reply);
+    }
+
     let mut updated_cfg = config.clone();
-    let used_mdl = cli
-        .model
-        .clone()
-        .unwrap_or_else(|| updated_cfg.get_model(&fallback_prov));
-    let _ = updated_cfg.record_recent_model_and_save(&fallback_prov, &used_mdl);
+    let _ = updated_cfg.record_recent_model_and_save(&final_provider, &final_model);
     Ok(())
 }
 

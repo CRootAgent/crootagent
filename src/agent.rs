@@ -397,11 +397,46 @@ impl Agent {
         Self::system_prompt_for_config(&Config::default())
     }
 
+    /// Auto-load workspace project instructions from `LONTAR.md`, `.lontar/LONTAR.md`, or `AGENTS.md`.
+    pub fn load_project_instructions(cwd: &Path) -> Option<(String, String)> {
+        const MAX_INSTRUCTION_CHARS: usize = 12_000;
+        let candidates = ["LONTAR.md", ".lontar/LONTAR.md", "AGENTS.md"];
+        for rel in candidates {
+            let path = cwd.join(rel);
+            if let Ok(raw) = fs::read_to_string(&path) {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let total_chars = trimmed.chars().count();
+                let body = if total_chars > MAX_INSTRUCTION_CHARS {
+                    format!(
+                        "{}\n...[dipotong pada {} dari {} karakter]",
+                        trimmed.chars().take(MAX_INSTRUCTION_CHARS).collect::<String>(),
+                        MAX_INSTRUCTION_CHARS,
+                        total_chars
+                    )
+                } else {
+                    trimmed.to_string()
+                };
+                return Some((rel.to_string(), body));
+            }
+        }
+        None
+    }
+
     pub fn system_prompt_for_config(config: &Config) -> String {
         let lang = config.effective_language();
-        let cwd = std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| ".".to_string());
+        let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = cwd_path.display().to_string();
+        let project_instructions_block = Self::load_project_instructions(&cwd_path)
+            .map(|(file_name, body)| {
+                format!(
+                    "\n\nInstruksi Proyek Aktif ({}):\n{}",
+                    file_name, body
+                )
+            })
+            .unwrap_or_default();
         let skill_list: Vec<String> = skills::load_all_skills()
             .into_iter()
             .map(|s| {
@@ -430,10 +465,11 @@ Prinsip Penalaran & Eksekusi (WAJIB diikuti):
 7. Saat merujuk konteks dokumen grounded (`NotebookLM`), sebutkan sumber chunk secara akurat tanpa mengarang fakta di luar isi dokumen.
 
 Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<nama>` atau `/skill <nama>`):
-{}"#,
+{}{}"#,
             cwd,
             lang.ai_reply_directive(),
-            skill_list.join("\n")
+            skill_list.join("\n"),
+            project_instructions_block
         )
     }
 
@@ -1185,5 +1221,27 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
         io::stdin().read_line(&mut input)?;
         let trimmed = input.trim().to_lowercase();
         Ok(trimmed == "y" || trimmed == "yes")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn loads_lontar_md_with_agents_md_fallback() {
+        let dir = tempdir().unwrap();
+        assert!(Agent::load_project_instructions(dir.path()).is_none());
+
+        fs::write(dir.path().join("AGENTS.md"), "Gunakan style Rust idiomatik.").unwrap();
+        let (name1, body1) = Agent::load_project_instructions(dir.path()).unwrap();
+        assert_eq!(name1, "AGENTS.md");
+        assert!(body1.contains("idiomatik"));
+
+        fs::write(dir.path().join("LONTAR.md"), "Prioritas LONTAR.md aktif.").unwrap();
+        let (name2, body2) = Agent::load_project_instructions(dir.path()).unwrap();
+        assert_eq!(name2, "LONTAR.md");
+        assert!(body2.contains("Prioritas LONTAR.md"));
     }
 }
