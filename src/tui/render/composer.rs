@@ -310,7 +310,16 @@ pub(crate) fn render_input_card(f: &mut Frame, app: &TuiApp, card_area: Rect) {
 
     let mut lines = vec![line_1];
     if inner.height >= 2 {
-        let len_hint = format!("{} chars  ·  {} [{}]", app.input.chars().count(), app.active_model, app.active_provider);
+        let (tier_badge, cost_badge) =
+            super::super::provider_cost_badge(&app.active_provider, &app.active_model);
+        let len_hint = format!(
+            "{} chars  ·  {} [{}] ({} · {})",
+            app.input.chars().count(),
+            app.active_model,
+            app.active_provider,
+            tier_badge,
+            cost_badge
+        );
         lines.push(Line::from(Span::styled(format!("   {}", len_hint), Style::default().fg(TEXT_DARK).bg(BG_CARD))));
     }
 

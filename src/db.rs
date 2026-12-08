@@ -24,6 +24,8 @@ pub struct DbDocument {
     pub file_path: String,
     pub file_type: String,
     pub file_size: i64,
+    #[serde(default)]
+    pub file_hash: String,
     pub chunk_count: i64,
     pub created_at: String,
 }
@@ -87,6 +89,7 @@ impl Database {
 
     pub fn open(path: PathBuf) -> Result<Self> {
         let conn = Connection::open(path)?;
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
         let db = Self { conn };
         db.init_schema()?;
         db.seed_free_providers()?;
@@ -95,6 +98,7 @@ impl Database {
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
         let db = Self { conn };
         db.init_schema()?;
         db.seed_free_providers()?;
@@ -120,6 +124,7 @@ impl Database {
                 file_path TEXT NOT NULL,
                 file_type TEXT NOT NULL,
                 file_size INTEGER NOT NULL,
+                file_hash TEXT NOT NULL DEFAULT '',
                 chunk_count INTEGER NOT NULL,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
@@ -169,6 +174,26 @@ impl Database {
             );
             "#,
         )?;
+        self.ensure_documents_file_hash_column()?;
+        Ok(())
+    }
+
+    fn ensure_documents_file_hash_column(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(documents)")?;
+        let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut has_file_hash = false;
+        for col in cols {
+            if col? == "file_hash" {
+                has_file_hash = true;
+                break;
+            }
+        }
+        if !has_file_hash {
+            self.conn.execute(
+                "ALTER TABLE documents ADD COLUMN file_hash TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -292,14 +317,15 @@ impl Database {
     // --- Document CRUD ---
     pub fn insert_document(&self, doc: &DbDocument, chunks: &[DbChunk]) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO documents (id, session_id, file_path, file_type, file_size, chunk_count, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO documents (id, session_id, file_path, file_type, file_size, file_hash, chunk_count, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 doc.id,
                 doc.session_id,
                 doc.file_path,
                 doc.file_type,
                 doc.file_size,
+                doc.file_hash,
                 doc.chunk_count,
                 doc.created_at
             ],
@@ -322,7 +348,7 @@ impl Database {
 
     pub fn list_documents(&self, session_id: &str) -> Result<Vec<DbDocument>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, session_id, file_path, file_type, file_size, chunk_count, created_at
+            "SELECT id, session_id, file_path, file_type, file_size, file_hash, chunk_count, created_at
              FROM documents WHERE session_id = ?1 ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map(params![session_id], |row| {
@@ -332,8 +358,9 @@ impl Database {
                 file_path: row.get(2)?,
                 file_type: row.get(3)?,
                 file_size: row.get(4)?,
-                chunk_count: row.get(5)?,
-                created_at: row.get(6)?,
+                file_hash: row.get(5)?,
+                chunk_count: row.get(6)?,
+                created_at: row.get(7)?,
             })
         })?;
 
@@ -342,6 +369,43 @@ impl Database {
             list.push(r?);
         }
         Ok(list)
+    }
+
+    pub fn find_document_by_path(&self, session_id: &str, file_path: &str) -> Result<Option<DbDocument>> {
+        let docs = self.list_documents(session_id)?;
+        let target_name = std::path::Path::new(file_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string());
+        Ok(docs.into_iter().find(|d| {
+            d.file_path == file_path
+                || target_name.as_deref().map_or(false, |name| {
+                    std::path::Path::new(&d.file_path)
+                        .file_name()
+                        .map(|dn| dn.to_string_lossy() == name)
+                        .unwrap_or(false)
+                })
+        }))
+    }
+
+    pub fn delete_document(&self, session_id: &str, id_or_path: &str) -> Result<bool> {
+        let docs = self.list_documents(session_id)?;
+        let target_doc = docs.into_iter().find(|d| {
+            d.id == id_or_path
+                || d.id.starts_with(id_or_path)
+                || d.file_path == id_or_path
+                || std::path::Path::new(&d.file_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy() == id_or_path)
+                    .unwrap_or(false)
+        });
+
+        if let Some(doc) = target_doc {
+            self.conn.execute("DELETE FROM document_chunks WHERE document_id = ?1", params![doc.id])?;
+            let affected = self.conn.execute("DELETE FROM documents WHERE id = ?1", params![doc.id])?;
+            Ok(affected > 0)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn get_document_chunks(&self, doc_id: &str) -> Result<Vec<DbChunk>> {

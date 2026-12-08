@@ -1,9 +1,12 @@
-use std::fs;
+use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
 use crate::agent::{Agent, ToolConfirmRequest};
 use crate::config::{Config, SkillActivation};
+use crate::db::{Database, DbTestLog};
+use crate::document::DocumentEngine;
 use crate::provider::{FailoverInfo, StreamDelta, TokenUsage};
 use crate::session::{MediaAttachment, Session};
 use crate::skills;
@@ -25,6 +28,7 @@ pub enum BgTaskOutput {
     FetchedModels { provider: String, models: Vec<String> },
     SkillInstalled { source: String, outcomes: Vec<skills::SkillInstallOutcome>, skill_modes: std::collections::HashMap<String, SkillActivation> },
     MediaAction { summary: String, generated_path: Option<String> },
+    TestResult { status: String, output: String, duration_ms: i64 },
     ConfirmTool { request: ToolConfirmRequest, responder: tokio::sync::oneshot::Sender<bool> },
     Error(String),
 }
@@ -100,7 +104,7 @@ pub(crate) fn spawn_agent_task_with_media(
         match agent.step_with_attachments(&mut sess, &prompt, attachments, &mode).await {
             Ok(outcome) => {
                 if let Some(path) = artifact_path {
-                    let _ = fs::write(path, &outcome.reply);
+                    let _ = DocumentEngine::write_artifact_file(Path::new(path), &outcome.reply);
                 }
                 let msg = match artifact_path {
                     Some("STUDY_GUIDE.md") => BgTaskOutput::StudyGuide {
@@ -400,5 +404,61 @@ pub(crate) fn spawn_mcp_sync_task(
                 tools: agent.tools,
             })
             .await;
+    })
+}
+
+pub(crate) fn spawn_test_task(
+    tx: tokio::sync::mpsc::Sender<BgTaskOutput>,
+    session_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            let output = Command::new("cargo").arg("test").output();
+            let duration_ms = start.elapsed().as_millis() as i64;
+            match output {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+                    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+                    let status = if out.status.success() { "PASS" } else { "FAIL" }.to_string();
+                    let summary_lines: Vec<&str> = stdout
+                        .lines()
+                        .filter(|l| l.contains("test result:") || l.contains("Running "))
+                        .collect();
+                    let combined = if summary_lines.is_empty() {
+                        format!("{}\n{}", stdout, stderr)
+                    } else {
+                        summary_lines.join("\n")
+                    };
+                    if let Ok(db) = Database::open_default() {
+                        let _ = db.insert_test_log(&DbTestLog {
+                            id: 0,
+                            session_id,
+                            test_name: "cargo_test_tui".to_string(),
+                            status: status.clone(),
+                            output: format!("STDOUT:\n{}\nSTDERR:\n{}", stdout, stderr),
+                            duration_ms,
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                        });
+                    }
+                    BgTaskOutput::TestResult {
+                        status,
+                        output: combined,
+                        duration_ms,
+                    }
+                }
+                Err(e) => BgTaskOutput::Error(format!("Gagal menjalankan cargo test: {}", e)),
+            }
+        })
+        .await;
+
+        match res {
+            Ok(msg) => {
+                let _ = tx.send(msg).await;
+            }
+            Err(e) => {
+                let _ = tx.send(BgTaskOutput::Error(format!("Task test error: {}", e))).await;
+            }
+        }
     })
 }

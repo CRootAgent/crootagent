@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
+use uuid::Uuid;
 
 pub struct WriteFileTool;
 
@@ -64,15 +65,31 @@ impl Tool for WriteFileTool {
             anyhow::bail!("File '{}' sudah ada dan overwrite diset ke false.", path_str);
         }
 
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("Gagal membuat direktori induk {:?}", parent))?;
-            }
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent_dir.exists() {
+            fs::create_dir_all(parent_dir)
+                .with_context(|| format!("Gagal membuat direktori induk {:?}", parent_dir))?;
         }
 
-        fs::write(path, content)
-            .with_context(|| format!("Gagal menulis file '{}'", path_str))?;
+        // Atomic write via sibling temporary file to prevent partial/corrupted writes
+        let tmp_name = format!(".lontar_tmp_{}", Uuid::new_v4());
+        let tmp_path = parent_dir.join(tmp_name);
+        fs::write(&tmp_path, content)
+            .with_context(|| format!("Gagal menulis berkas sementara untuk '{}'", path_str))?;
+
+        if let Err(rename_err) = fs::rename(&tmp_path, path) {
+            let fallback_res = fs::write(path, content);
+            let _ = fs::remove_file(&tmp_path);
+            fallback_res.with_context(|| {
+                format!(
+                    "Gagal menulis file '{}' (rename error: {})",
+                    path_str, rename_err
+                )
+            })?;
+        }
 
         Ok(format!("Berhasil menulis {} byte ke '{}'", content.len(), path_str))
     }

@@ -36,6 +36,7 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem { group: "System", name: "Retry / regenerate last response", shortcut: "/retry", action: "retry_last" },
     PaletteItem { group: "System", name: "Edit last user prompt", shortcut: "/edit", action: "edit_last" },
     PaletteItem { group: "System", name: "Undo last AI file edit", shortcut: "/undo", action: "undo_file" },
+    PaletteItem { group: "System", name: "Run unit tests (cargo test)", shortcut: "/test", action: "run_tests" },
     PaletteItem { group: "System", name: "Git diff status", shortcut: "/diff", action: "diff" },
     PaletteItem { group: "System", name: "Clear conversation", shortcut: "ctrl+l", action: "clear" },
     PaletteItem { group: "System", name: "Exit Lontar", shortcut: "ctrl+c", action: "exit" },
@@ -118,6 +119,16 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         name: "/context list",
         description: "Lihat daftar dokumen yang aktif di sesi ini",
         example: "/context list",
+    },
+    SlashCommandDef {
+        name: "/context remove",
+        description: "Hapus satu dokumen dari konteks sesi ini",
+        example: "/context remove <nama_file/id>",
+    },
+    SlashCommandDef {
+        name: "/test",
+        description: "Jalankan cargo test & simpan log hasil ke SQLite",
+        example: "/test",
     },
     SlashCommandDef {
         name: "/media attach",

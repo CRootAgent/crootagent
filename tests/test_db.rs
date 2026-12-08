@@ -71,6 +71,7 @@ fn test_db_document_and_chunks() {
         file_path: "/docs/arsitektur.md".to_string(),
         file_type: "md".to_string(),
         file_size: 4096,
+        file_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
         chunk_count: 2,
         created_at: "2026-11-23T10:00:00Z".to_string(),
     };

@@ -37,13 +37,14 @@ fn test_slash_command_matching_and_dismissal() {
     assert!(names.contains(&"/context list"));
     assert!(names.contains(&"/config set"));
 
-    // 3. When typing '/context ', should match /context add and /context list
+    // 3. When typing '/context ', should match /context add, /context list, and /context remove
     app.input = "/context ".to_string();
     let matches = app.get_matching_slash_commands();
     let names: Vec<&str> = matches.iter().map(|m| m.name).collect();
     assert!(names.contains(&"/context add"));
     assert!(names.contains(&"/context list"));
-    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"/context remove"));
+    assert_eq!(names.len(), 3);
 
     // 4. When typing '/context a', should only match /context add
     app.input = "/context a".to_string();

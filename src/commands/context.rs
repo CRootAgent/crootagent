@@ -90,6 +90,21 @@ pub fn handle_context_command(action: &ContextCommands, cli: &Cli, config: &Conf
                 }
             }
         }
+        ContextCommands::Remove { target } => {
+            if db.delete_document(&session.id, target)? {
+                println!(
+                    "{} Dokumen '{}' berhasil dihapus dari konteks sesi.",
+                    "✔".green().bold(),
+                    target
+                );
+            } else {
+                println!(
+                    "{} Dokumen '{}' tidak ditemukan di sesi aktif.",
+                    "⚠".yellow(),
+                    target
+                );
+            }
+        }
         ContextCommands::Clear => {
             db.clear_session_documents(&session.id)?;
             db.clear_session_media(&session.id)?;

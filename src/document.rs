@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,11 +21,46 @@ pub struct GroundedChunk {
 pub struct DocumentEngine;
 
 impl DocumentEngine {
-    /// Ingest a file (markdown, text, code, or pdf) into the database for a session.
+    /// Compute SHA-256 hex digest of a file for integrity validation and re-indexing.
+    pub fn compute_sha256(path: &Path) -> Result<String> {
+        let bytes = fs::read(path)
+            .with_context(|| format!("Gagal membaca byte file {:?} untuk hash SHA-256", path))?;
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let digest = hasher.finalize();
+        Ok(digest.iter().map(|b| format!("{:02x}", b)).collect())
+    }
+
+    /// Normalize extracted text by removing null/control anomalies and collapsing excess blank lines.
+    pub fn normalize_extracted_text(raw: &str) -> String {
+        let cleaned: String = raw
+            .chars()
+            .filter(|&c| c == '\n' || c == '\r' || c == '\t' || !c.is_control())
+            .collect();
+
+        let mut out_lines = Vec::new();
+        let mut consecutive_empty = 0usize;
+        for line in cleaned.lines() {
+            let trimmed_end = line.trim_end();
+            if trimmed_end.trim().is_empty() {
+                consecutive_empty += 1;
+                if consecutive_empty <= 1 {
+                    out_lines.push("");
+                }
+            } else {
+                consecutive_empty = 0;
+                out_lines.push(trimmed_end);
+            }
+        }
+        out_lines.join("\n").trim().to_string()
+    }
+
+    /// Ingest a file (markdown, text, code, docx, or pdf) into the database for a session.
+    /// Computes SHA-256 hash; skips redundant re-indexing if unchanged, or re-indexes if modified.
     pub fn ingest_file(db: &Database, session_id: &str, path_str: &str) -> Result<DbDocument> {
         let path = PathBuf::from(path_str);
-        if !path.exists() {
-            anyhow::bail!("File {:?} tidak ditemukan", path);
+        if !path.exists() || !path.is_file() {
+            anyhow::bail!("File {:?} tidak ditemukan atau bukan berkas reguler", path);
         }
 
         let metadata = fs::metadata(&path)
@@ -36,6 +72,16 @@ impl DocumentEngine {
             .unwrap_or("txt")
             .to_lowercase();
 
+        let file_hash = Self::compute_sha256(&path)?;
+        let path_lossy = path.to_string_lossy().to_string();
+
+        if let Some(existing) = db.find_document_by_path(session_id, &path_lossy)? {
+            if !existing.file_hash.is_empty() && existing.file_hash == file_hash {
+                return Ok(existing);
+            }
+            let _ = db.delete_document(session_id, &existing.id)?;
+        }
+
         let raw_text = Self::extract_text(&path, &file_type)?;
         let chunks_text = Self::chunk_text(&raw_text, 800, 100);
 
@@ -43,9 +89,10 @@ impl DocumentEngine {
         let db_doc = DbDocument {
             id: doc_id.clone(),
             session_id: session_id.to_string(),
-            file_path: path.to_string_lossy().to_string(),
+            file_path: path_lossy,
             file_type,
             file_size,
+            file_hash,
             chunk_count: chunks_text.len() as i64,
             created_at: Utc::now().to_rfc3339(),
         };
@@ -66,27 +113,31 @@ impl DocumentEngine {
         Ok(db_doc)
     }
 
-    /// Extract text from file based on type
+    /// Extract text from file based on type (PDF, DOCX, Markdown, Plain Text, Code).
     pub fn extract_text(path: &Path, file_type: &str) -> Result<String> {
-        match file_type {
+        match file_type.to_lowercase().as_str() {
             "pdf" => {
-                // Read PDF using lopdf for high quality text extraction
+                // Read PDF using lopdf with sorted page order and [Halaman N] labels
                 if let Ok(doc) = lopdf::Document::load(path) {
                     let mut text = String::new();
-                    let pages: Vec<u32> = doc.get_pages().keys().cloned().collect();
+                    let mut pages: Vec<u32> = doc.get_pages().keys().cloned().collect();
+                    pages.sort_unstable();
                     for page in pages {
                         if let Ok(page_text) = doc.extract_text(&[page]) {
-                            text.push_str(&page_text);
-                            text.push('\n');
+                            let norm_page = Self::normalize_extracted_text(&page_text);
+                            if !norm_page.is_empty() {
+                                text.push_str(&format!("[Halaman {}]\n{}\n\n", page, norm_page));
+                            }
                         }
                     }
-                    if !text.trim().is_empty() {
-                        return Ok(text);
+                    let normalized = Self::normalize_extracted_text(&text);
+                    if !normalized.is_empty() {
+                        return Ok(normalized);
                     }
                 }
                 // Fallback if lopdf fails or yields empty
                 let bytes = fs::read(path)?;
-                Ok(Self::extract_pdf_simple(&bytes))
+                Ok(Self::normalize_extracted_text(&Self::extract_pdf_simple(&bytes)))
             }
             "docx" => {
                 let bytes = fs::read(path)
@@ -98,7 +149,7 @@ impl DocumentEngine {
                 // Plain text / markdown / code
                 let content = fs::read_to_string(path)
                     .with_context(|| format!("Gagal membaca isi file {:?}", path))?;
-                Ok(content)
+                Ok(Self::normalize_extracted_text(&content))
             }
         }
     }
@@ -452,13 +503,14 @@ impl DocumentEngine {
         text
     }
 
-    /// Chunk text into overlapping segments
+    /// Chunk text into overlapping segments with safe step bounds.
     pub fn chunk_text(text: &str, chunk_words: usize, overlap_words: usize) -> Vec<String> {
         let words: Vec<&str> = text.split_whitespace().collect();
-        if words.is_empty() {
+        if words.is_empty() || chunk_words == 0 {
             return vec![];
         }
 
+        let step = chunk_words.saturating_sub(overlap_words).max(1);
         let mut chunks = Vec::new();
         let mut start = 0;
 
@@ -470,7 +522,7 @@ impl DocumentEngine {
             if end >= words.len() {
                 break;
             }
-            start += chunk_words - overlap_words;
+            start += step;
         }
 
         chunks
@@ -486,11 +538,11 @@ impl DocumentEngine {
         let query_terms: Vec<String> = query
             .to_lowercase()
             .split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
             .filter(|w| w.len() > 2)
-            .map(|s| s.to_string())
             .collect();
 
-        let mut scored_chunks: Vec<(usize, String, String)> = Vec::new(); // (score, file_path, content)
+        let mut scored_chunks: Vec<(usize, String, i64, String)> = Vec::new();
 
         for doc in &docs {
             let chunks = db.get_document_chunks(&doc.id)?;
@@ -498,28 +550,29 @@ impl DocumentEngine {
                 let content_lower = chunk.content.to_lowercase();
                 let mut score = 0;
                 for term in &query_terms {
-                    if content_lower.contains(term) {
-                        score += 1;
+                    let hits = content_lower.matches(term).count();
+                    if hits > 0 {
+                        score += 2 + hits.min(3);
                     }
                 }
-                scored_chunks.push((score, doc.file_path.clone(), chunk.content));
+                scored_chunks.push((score, doc.file_path.clone(), chunk.chunk_index, chunk.content));
             }
         }
 
-        // Sort descending by score
         scored_chunks.sort_by(|a, b| b.0.cmp(&a.0));
 
         let selected = scored_chunks.into_iter().take(max_chunks);
         let mut context_block = String::from("\n=== GROUNDED CONTEXT FROM NOTEBOOKLM DOCUMENTS ===\n");
-        for (idx, (score, path, content)) in selected.enumerate() {
+        for (idx, (score, path, chunk_idx, content)) in selected.enumerate() {
             let file_name = Path::new(&path)
                 .file_name()
                 .map(|f| f.to_string_lossy().to_string())
                 .unwrap_or(path.clone());
             context_block.push_str(&format!(
-                "\n--- [Source #{}: {} | Relevance Score: {}] ---\n{}\n",
+                "\n--- [Source #{}: {} | Chunk #{} | Relevance Score: {}] ---\n{}\n",
                 idx + 1,
                 file_name,
+                chunk_idx + 1,
                 score,
                 content
             ));
@@ -527,6 +580,44 @@ impl DocumentEngine {
         context_block.push_str("\n=== END GROUNDED CONTEXT ===\n");
 
         Ok(context_block)
+    }
+
+    /// Write a generated artifact (STUDY_GUIDE.md, PRD.md, TASKLIST.md) safely to disk.
+    pub fn write_artifact_file(out_path: &Path, content: &str) -> Result<()> {
+        if content.trim().is_empty() {
+            anyhow::bail!("Konten artefak kosong; file {:?} tidak ditulis.", out_path);
+        }
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(out_path, content)
+            .with_context(|| format!("Gagal menulis artefak ke {:?}", out_path))?;
+        Ok(())
+    }
+
+    /// Parse Markdown task checklist lines (`- [ ] ...` / `- [x] ...`) for TUI roadmap synchronization.
+    pub fn parse_tasklist_markdown(md: &str) -> Vec<(bool, String)> {
+        let mut items = Vec::new();
+        for line in md.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
+                let label = rest.trim();
+                if !label.is_empty() {
+                    items.push((false, label.to_string()));
+                }
+            } else if let Some(rest) = trimmed
+                .strip_prefix("- [x] ")
+                .or_else(|| trimmed.strip_prefix("- [X] "))
+            {
+                let label = rest.trim();
+                if !label.is_empty() {
+                    items.push((true, label.to_string()));
+                }
+            }
+        }
+        items
     }
 
     /// Generate NotebookLM Study Guide artifact

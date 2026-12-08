@@ -34,7 +34,7 @@ pub async fn handle_study_guide_command(args: &StudyGuideArgs, cli: &Cli, config
     let response = agent.step(&mut session, &prompt).await?;
 
     let out_path = args.output.clone().unwrap_or_else(|| "STUDY_GUIDE.md".to_string());
-    fs::write(&out_path, &response)?;
+    DocumentEngine::write_artifact_file(Path::new(&out_path), &response)?;
     println!("\n{} Study Guide berhasil disimpan ke: {}", "✔".green().bold(), out_path.bold().cyan());
 
     Ok(())
@@ -43,6 +43,11 @@ pub async fn handle_study_guide_command(args: &StudyGuideArgs, cli: &Cli, config
 pub async fn handle_prd_command(args: &PrdArgs, cli: &Cli, config: &Config) -> Result<()> {
     let db = Database::open_default()?;
     let mut session = get_or_create_session(cli, config)?;
+
+    if let Some(file_path) = &args.file {
+        println!("{} Meng-ingest file rujukan: {}...", "📄".cyan(), file_path);
+        let _ = DocumentEngine::ingest_file(&db, &session.id, file_path)?;
+    }
 
     let grounded_context = DocumentEngine::retrieve_context(&db, &session.id, &args.idea, 6)?;
     let prompt = DocumentEngine::build_prd_prompt(&args.idea, &grounded_context);
@@ -55,7 +60,7 @@ pub async fn handle_prd_command(args: &PrdArgs, cli: &Cli, config: &Config) -> R
     let response = agent.step(&mut session, &prompt).await?;
 
     let out_path = args.output.clone().unwrap_or_else(|| "PRD.md".to_string());
-    fs::write(&out_path, &response)?;
+    DocumentEngine::write_artifact_file(Path::new(&out_path), &response)?;
     println!("\n{} Dokumen PRD berhasil disimpan ke: {}", "✔".green().bold(), out_path.bold().cyan());
 
     Ok(())
@@ -80,7 +85,7 @@ pub async fn handle_tasklist_command(args: &TasklistArgs, cli: &Cli, config: &Co
     let response = agent.step(&mut session, &prompt).await?;
 
     let out_path = args.output.clone().unwrap_or_else(|| "TASKLIST.md".to_string());
-    fs::write(&out_path, &response)?;
+    DocumentEngine::write_artifact_file(Path::new(&out_path), &response)?;
     println!("\n{} Tasklist berhasil disimpan ke: {}", "✔".green().bold(), out_path.bold().cyan());
 
     Ok(())

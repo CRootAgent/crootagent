@@ -60,6 +60,17 @@ pub fn mode_name_normalized(mode: &str) -> &'static str {
     }
 }
 
+/// Returns tier label ("Free" or "Paid") and cost indicator ("Rp0" or "BYOK") for status badges.
+pub fn provider_cost_badge(provider_id: &str, model_id: &str) -> (&'static str, &'static str) {
+    let canon = crate::config::Config::canonical_provider_name(provider_id);
+    let model_lower = model_id.to_lowercase();
+    if canon == "openai" || canon == "anthropic" || model_lower == "deepseek-v4-pro" {
+        ("Paid", "BYOK")
+    } else {
+        ("Free", "Rp0")
+    }
+}
+
 pub use clipboard::{
     base64_encode, copy_to_clipboard, format_all_messages_for_copy, last_assistant_message_text,
     open_url_in_browser,

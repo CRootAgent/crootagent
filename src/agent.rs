@@ -486,7 +486,25 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
         Self::process_inline_mentions_with_media(input).0
     }
 
+    /// Pre-process prompt to handle inline `@doc` mentions with optional SQLite fallback
+    /// for documents already grounded in the current session.
+    pub fn process_inline_mentions_with_db(
+        input: &str,
+        db: Option<&Database>,
+        session_id: Option<&str>,
+    ) -> String {
+        Self::process_inline_mentions_full(input, db, session_id).0
+    }
+
     pub fn process_inline_mentions_with_media(input: &str) -> (String, Vec<MediaAttachment>) {
+        Self::process_inline_mentions_full(input, None, None)
+    }
+
+    fn process_inline_mentions_full(
+        input: &str,
+        db: Option<&Database>,
+        session_id: Option<&str>,
+    ) -> (String, Vec<MediaAttachment>) {
         let mut processed = input.to_string();
         let mut media_attachments = Vec::new();
         let mut refs: Vec<String> = Vec::new();
@@ -526,7 +544,7 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                         token.push(c);
                         chars.next();
                     }
-                    let cleaned = token.trim_end_matches([',', '.', ';', ':', ')', ']']).to_string();
+                    let cleaned = token.trim_end_matches([',', '.', ';', ':', ')', ']', '?', '!']).to_string();
                     if !cleaned.is_empty() {
                         refs.push(cleaned);
                     }
@@ -550,6 +568,24 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
             };
             let path = Path::new(&expanded);
             if !path.exists() {
+                if let (Some(database), Some(sess_id)) = (db, session_id) {
+                    if let Ok(Some(doc)) = database.find_document_by_path(sess_id, &file_ref) {
+                        if let Ok(chunks) = database.get_document_chunks(&doc.id) {
+                            if !chunks.is_empty() {
+                                let combined: String = chunks
+                                    .into_iter()
+                                    .take(4)
+                                    .map(|c| format!("[Chunk #{}]\n{}", c.chunk_index + 1, c.content))
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n");
+                                processed.push_str(&format!(
+                                    "\n\n[Konten Dokumen Tergrounding @{}]:\n```\n{}\n```\n",
+                                    file_ref, combined
+                                ));
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             if path.is_dir() {
@@ -695,8 +731,16 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
         let lang = self.config.effective_language();
         self.emit_progress(crate::i18n::fmt_preparing_context(lang));
 
-        // Process @filename & @media mentions
-        let (processed_input, mut inline_attachments) = Self::process_inline_mentions_with_media(&skill_augmented_input);
+        // Process @filename & @media mentions (with SQLite grounded document fallback)
+        let (processed_input, mut inline_attachments) = if let Some(db_lock) = &self.db {
+            if let Ok(db) = db_lock.lock() {
+                Self::process_inline_mentions_full(&skill_augmented_input, Some(&db), Some(&session.id))
+            } else {
+                Self::process_inline_mentions_with_media(&skill_augmented_input)
+            }
+        } else {
+            Self::process_inline_mentions_with_media(&skill_augmented_input)
+        };
         let mut combined_attachments = explicit_attachments;
         for att in inline_attachments.drain(..) {
             if !combined_attachments.iter().any(|existing| existing.path == att.path) {

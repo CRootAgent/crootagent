@@ -148,6 +148,10 @@ async fn main() -> Result<()> {
             commands::db::handle_db_command(&args.action)?;
             return Ok(());
         }
+        Some(Commands::Test(args)) => {
+            commands::repl::handle_test_command(args, &cli, &config).await?;
+            return Ok(());
+        }
         Some(Commands::Run(args)) => {
             let prompt = combine_prompt_with_stdin(&args.prompt.join(" "), read_piped_stdin());
             commands::repl::run_single_task(&prompt, &cli, &config).await?;

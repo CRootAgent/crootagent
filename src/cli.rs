@@ -84,6 +84,9 @@ pub enum Commands {
     /// Inspect local SQLite CRUD database
     Db(DbArgs),
 
+    /// Run project tests (cargo test) and optionally report code coverage
+    Test(TestArgs),
+
     /// View guide and tutorials to obtain free API keys from AI providers
     Guide(GuideArgs),
 
@@ -105,6 +108,13 @@ pub struct UpdateArgs {
     /// Only check for updates without printing install commands
     #[arg(long)]
     pub check: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct TestArgs {
+    /// Also run cargo-tarpaulin code coverage report if available
+    #[arg(long)]
+    pub coverage: bool,
 }
 
 #[derive(Args, Debug)]
@@ -243,6 +253,11 @@ pub enum ContextCommands {
     },
     /// List grounded documents and chunks in the active session
     List,
+    /// Remove a specific grounded document by ID, path, or filename
+    Remove {
+        /// Document ID, path, or filename
+        target: String,
+    },
     /// Clear all grounded documents in the active session
     Clear,
 }
@@ -267,6 +282,10 @@ pub struct PrdArgs {
     /// Feature idea or problem statement
     #[arg(required = true)]
     pub idea: String,
+
+    /// Optional specific file to ground the PRD on
+    #[arg(short, long)]
+    pub file: Option<String>,
 
     /// Output file path (defaults to PRD.md)
     #[arg(short, long)]

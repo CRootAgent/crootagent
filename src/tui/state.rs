@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::agent::{Agent, ToolConfirmRequest};
 use crate::config::{Config, PermissionMode, SkillActivation};
 use crate::db::{Database, DbMediaAsset, DbSession};
+use crate::document::DocumentEngine;
 use crate::i18n::{self, UiLang};
 use crate::media::{MediaEngine, MediaMetadata};
 use crate::provider::{FailoverInfo, TokenUsage};
@@ -327,7 +328,10 @@ impl TuiApp {
             }
         }
 
-        let tasklist: Vec<(bool, String)> = Vec::new();
+        let tasklist: Vec<(bool, String)> = fs::read_to_string("TASKLIST.md")
+            .ok()
+            .map(|md| DocumentEngine::parse_tasklist_markdown(&md))
+            .unwrap_or_default();
 
         let has_key = agent.config.has_configured_provider(&provider_name);
         let api_error = if has_key {
@@ -831,6 +835,15 @@ impl TuiApp {
 
     pub fn scroll_to_bottom(&mut self) {
         self.scroll_offset_from_bottom = 0;
+    }
+
+    pub fn refresh_tasklist_from_file(&mut self) {
+        if let Ok(md) = fs::read_to_string("TASKLIST.md") {
+            let parsed = DocumentEngine::parse_tasklist_markdown(&md);
+            if !parsed.is_empty() {
+                self.tasklist = parsed;
+            }
+        }
     }
 
     pub fn refresh_docs(&mut self) {

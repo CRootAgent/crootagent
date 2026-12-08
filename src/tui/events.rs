@@ -32,7 +32,7 @@ use super::state::{
 };
 use super::tasks::{
     spawn_agent_task, spawn_agent_task_with_media, spawn_compact_task, spawn_fetch_models_task,
-    spawn_install_skill_task, spawn_mcp_sync_task, spawn_media_tool_task,
+    spawn_install_skill_task, spawn_mcp_sync_task, spawn_media_tool_task, spawn_test_task,
     start_prompt_task_with_media, start_queued_task, BgTaskOutput,
 };
 use super::{COLOR_PLAN, COLOR_STUDY};
@@ -272,6 +272,7 @@ pub async fn run_tui_with_media(
                                 app.session_usage.total_tokens += u.total_tokens;
                             }
                             let model_info = app.apply_failover(failover);
+                            app.refresh_tasklist_from_file();
                             app.messages.push(ChatMessageItem {
                                 sender: "Lontar".to_string(),
                                 text: format!("✔ Tersimpan ke `{}`:\n\n{}", out_path, reply),
@@ -375,6 +376,23 @@ pub async fn run_tui_with_media(
                             });
                             app.scroll_to_bottom();
                             should_auto_dequeue = true;
+                        }
+                        BgTaskOutput::TestResult { status, output, duration_ms } => {
+                            let badge = if status == "PASS" { "✔ PASS" } else { "✖ FAIL" };
+                            app.messages.push(ChatMessageItem {
+                                sender: "System".to_string(),
+                                text: format!(
+                                    "🧪 **Hasil Pengujian (`cargo test`) — {} ({} ms)**\n```\n{}\n```\n✔ Log pengujian tersimpan di SQLite tabel `test_logs`.",
+                                    badge, duration_ms, output.trim()
+                                ),
+                                mode_name: app.mode.name().to_string(),
+                                mode_color: app.mode.color(),
+                                model_info: format!("{} {}", app.active_model, app.active_provider),
+                                reasoning: None,
+                                tokens: None,
+                            });
+                            app.scroll_to_bottom();
+                            should_auto_dequeue = false;
                         }
                         BgTaskOutput::Error(err_msg) => {
                             let formatted = format_api_error(&err_msg);
@@ -1044,6 +1062,12 @@ pub async fn run_tui_with_media(
                                     "fetch_models" => {
                                         let prov = app.active_provider.clone();
                                         active_task = Some(spawn_fetch_models_task(task_tx.clone(), &mut app, &prov));
+                                    }
+                                    "run_tests" => {
+                                        app.is_loading = true;
+                                        app.interrupt_armed = false;
+                                        app.armed_time = None;
+                                        active_task = Some(spawn_test_task(task_tx.clone(), app.session.id.clone()));
                                     }
                                     "paste_image" => {
                                         match read_clipboard_image_to_temp() {
@@ -2908,6 +2932,42 @@ pub async fn run_tui_with_media(
                     tokens: None,
                                     });
                                 }
+                            } else if trimmed.starts_with("/context remove ") {
+                                let target = trimmed.trim_start_matches("/context remove ").trim();
+                                if !target.is_empty() {
+                                    if let Ok(db) = Database::open_default() {
+                                        let removed = db.delete_document(&app.session.id, target).unwrap_or(false);
+                                        app.refresh_docs();
+                                        app.messages.push(ChatMessageItem {
+                                            sender: "System".to_string(),
+                                            text: if removed {
+                                                format!("✔ Dokumen '{}' berhasil dihapus dari konteks sesi.", target)
+                                            } else {
+                                                format!("⚠ Dokumen '{}' tidak ditemukan di sesi ini.", target)
+                                            },
+                                            mode_name: app.mode.name().to_string(),
+                                            mode_color: app.mode.color(),
+                                            model_info: format!("{} {}", app.active_model, app.active_provider),
+                                            reasoning: None,
+                                            tokens: None,
+                                        });
+                                    }
+                                }
+                            } else if trimmed == "/test" {
+                                app.messages.push(ChatMessageItem {
+                                    sender: "System".to_string(),
+                                    text: "🧪 Menjalankan `cargo test` di workspace...".to_string(),
+                                    mode_name: app.mode.name().to_string(),
+                                    mode_color: app.mode.color(),
+                                    model_info: format!("{} {}", app.active_model, app.active_provider),
+                                    reasoning: None,
+                                    tokens: None,
+                                });
+                                app.scroll_to_bottom();
+                                app.is_loading = true;
+                                app.interrupt_armed = false;
+                                app.armed_time = None;
+                                active_task = Some(spawn_test_task(task_tx.clone(), app.session.id.clone()));
                             } else if trimmed == "/attach"
                                 || trimmed.starts_with("/attach ")
                                 || trimmed == "/context add"

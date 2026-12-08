@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lontar::agent::Agent;
-use lontar::cli::Cli;
+use lontar::cli::{Cli, TestArgs};
 use lontar::config::Config;
 use lontar::db::{Database, DbTestLog};
 use lontar::document::DocumentEngine;
@@ -14,6 +14,7 @@ use lontar::media::MediaEngine;
 use lontar::router::LlmRouter;
 use lontar::session::SessionStore;
 use lontar::tools::ToolRegistry;
+use std::fs;
 use std::path::Path;
 
 use super::media::{build_media_attachments_from_paths, register_media_asset_in_db};
@@ -93,16 +94,20 @@ pub async fn run_interactive_session(
 
     let mut session = get_or_create_session(cli, config)?;
     let requested = cli.provider.as_deref().unwrap_or(&config.default_provider);
-    let resolved_provider = if config.has_configured_provider(requested) {
+    let mut active_provider = if config.has_configured_provider(requested) {
         requested.to_string()
     } else {
         config.first_configured_provider().unwrap_or_else(|| requested.to_string())
     };
-    let provider_name = resolved_provider.as_str();
-    let router = LlmRouter::new(provider_name, cli.model.as_deref(), config)?;
+    let mut active_model = cli
+        .model
+        .clone()
+        .unwrap_or_else(|| config.get_model(&active_provider));
+    let mut local_config = config.clone();
+    let router = LlmRouter::new(&active_provider, Some(&active_model), &local_config)?;
     let tools = ToolRegistry::new();
-    let mut agent = Agent::new(Arc::new(router), tools, config.clone(), cli.yes);
-    if !config.mcp_servers.is_empty() {
+    let mut agent = Agent::new(Arc::new(router), tools, local_config.clone(), cli.yes);
+    if !local_config.mcp_servers.is_empty() {
         agent.sync_mcp_tools().await;
     }
 
@@ -112,6 +117,7 @@ pub async fn run_interactive_session(
     } else {
         0
     };
+    let (tier_badge, cost_badge) = lontar::tui::provider_cost_badge(&active_provider, &active_model);
 
     println!("╭─────────────────────────────────────────────────────────────────────────╮");
     println!(
@@ -122,7 +128,13 @@ pub async fn run_interactive_session(
     println!(
         "│ {} {:<56} │",
         "Model  :".bold().cyan(),
-        format!("{} [{}]", config.get_model(provider_name).yellow().bold(), provider_name.green().bold())
+        format!(
+            "{} [{}] ({}) │ Biaya: {}",
+            active_model.yellow().bold(),
+            active_provider.green().bold(),
+            tier_badge.green().bold(),
+            cost_badge.cyan().bold()
+        )
     );
     println!(
         "│ {} {:<56} │",
@@ -135,7 +147,7 @@ pub async fn run_interactive_session(
 
     let initial_media = build_media_attachments_from_paths(&cli.media)?;
     if let Some(prompt) = initial_prompt {
-        println!("{}> {}", "lontar".bold().cyan(), prompt);
+        println!("{} {}", "lontar »".bold().cyan(), prompt);
         let _ = agent
             .step_with_attachments(&mut session, &prompt, initial_media, "build")
             .await?;
@@ -152,7 +164,7 @@ pub async fn run_interactive_session(
     let _ = rl.load_history(&history_file);
 
     loop {
-        let prompt_str = format!("{}> ", "lontar".bold().cyan());
+        let prompt_str = format!("{} ", "lontar »".bold().cyan());
         match rl.readline(&prompt_str) {
             Ok(line) => {
                 let trimmed = line.trim();
@@ -177,10 +189,66 @@ pub async fn run_interactive_session(
                             continue;
                         }
                         "/model" => {
-                            if parts.len() > 1 {
-                                println!("Untuk mengganti model, jalankan: lontar config set default_provider {}", parts[1]);
+                            if parts.len() >= 3 {
+                                let prov = Config::canonical_provider_name(parts[1]);
+                                let mdl = parts[2];
+                                active_provider = prov.clone();
+                                active_model = mdl.to_string();
+                                let _ = local_config.activate_provider_and_save(&prov, Some(mdl));
+                                agent.config = local_config.clone();
+                                agent.update_provider(&prov, Some(mdl));
+                                session.provider = prov.clone();
+                                session.model = mdl.to_string();
+                                let _ = SessionStore::save(&session);
+                                let (tb, cb) = lontar::tui::provider_cost_badge(&prov, mdl);
+                                println!(
+                                    "{} Model aktif beralih ke: {} [{}] ({} │ {})",
+                                    "✔".green().bold(),
+                                    mdl.yellow().bold(),
+                                    prov.green(),
+                                    tb,
+                                    cb
+                                );
+                            } else if parts.len() == 2 {
+                                let val = parts[1];
+                                let canon = Config::canonical_provider_name(val);
+                                if Config::is_builtin_provider(&canon)
+                                    || local_config.custom_providers.contains_key(&canon)
+                                {
+                                    active_provider = canon.clone();
+                                    active_model = local_config.get_model(&canon);
+                                } else {
+                                    active_model = val.to_string();
+                                }
+                                let _ = local_config
+                                    .activate_provider_and_save(&active_provider, Some(&active_model));
+                                agent.config = local_config.clone();
+                                agent.update_provider(&active_provider, Some(&active_model));
+                                session.provider = active_provider.clone();
+                                session.model = active_model.clone();
+                                let _ = SessionStore::save(&session);
+                                let (tb, cb) =
+                                    lontar::tui::provider_cost_badge(&active_provider, &active_model);
+                                println!(
+                                    "{} Model aktif beralih ke: {} [{}] ({} │ {})",
+                                    "✔".green().bold(),
+                                    active_model.yellow().bold(),
+                                    active_provider.green(),
+                                    tb,
+                                    cb
+                                );
                             } else {
-                                print_supported_models(config);
+                                let (tb, cb) =
+                                    lontar::tui::provider_cost_badge(&active_provider, &active_model);
+                                println!(
+                                    "{} Model aktif saat ini: {} [{}] ({} │ {})",
+                                    "●".cyan().bold(),
+                                    active_model.yellow().bold(),
+                                    active_provider.green().bold(),
+                                    tb,
+                                    cb
+                                );
+                                print_supported_models(&local_config);
                             }
                             continue;
                         }
@@ -193,9 +261,26 @@ pub async fn run_interactive_session(
                                                 println!("{} Media '{}' terdaftar ke katalog sesi.", "✔".green(), p);
                                             }
                                         } else {
-                                            let _ = DocumentEngine::ingest_file(d, &session.id, p);
-                                            println!("{} Dokumen '{}' ter-ingest ke konteks.", "✔".green(), p);
+                                            match DocumentEngine::ingest_file(d, &session.id, p) {
+                                                Ok(doc) => println!(
+                                                    "{} Dokumen '{}' ter-ingest ({} chunk, SHA-256: {}...).",
+                                                    "✔".green(),
+                                                    doc.file_path,
+                                                    doc.chunk_count,
+                                                    doc.file_hash.chars().take(12).collect::<String>()
+                                                ),
+                                                Err(e) => eprintln!("{} Gagal ingest '{}': {}", "✖".red(), p, e),
+                                            }
                                         }
+                                    }
+                                }
+                            } else if parts.len() > 2 && parts[1] == "remove" {
+                                let target = parts[2..].join(" ");
+                                if let Some(d) = &db {
+                                    if d.delete_document(&session.id, &target).unwrap_or(false) {
+                                        println!("{} Dokumen '{}' dihapus dari konteks.", "✔".green(), target);
+                                    } else {
+                                        println!("{} Dokumen '{}' tidak ditemukan.", "⚠".yellow(), target);
                                     }
                                 }
                             } else if let Some(d) = &db {
@@ -203,6 +288,53 @@ pub async fn run_interactive_session(
                                 println!("Grounded docs ({}):", docs.len());
                                 for doc in docs {
                                     println!("- {} ({} chunks)", doc.file_path, doc.chunk_count);
+                                }
+                            }
+                            continue;
+                        }
+                        "/study-guide" => {
+                            let topic = trimmed.trim_start_matches("/study-guide").trim();
+                            let topic = if topic.is_empty() { "Ringkasan Dokumen Grounded" } else { topic };
+                            let ctx = db
+                                .as_ref()
+                                .and_then(|d| DocumentEngine::retrieve_context(d, &session.id, topic, 6).ok())
+                                .unwrap_or_default();
+                            let prompt = DocumentEngine::build_study_guide_prompt(topic, &ctx);
+                            if let Ok(reply) = agent.step(&mut session, &prompt).await {
+                                if DocumentEngine::write_artifact_file(Path::new("STUDY_GUIDE.md"), &reply).is_ok() {
+                                    println!("{} Tersimpan ke STUDY_GUIDE.md", "✔".green().bold());
+                                }
+                            }
+                            continue;
+                        }
+                        "/prd" => {
+                            let idea = trimmed.trim_start_matches("/prd").trim();
+                            let idea = if idea.is_empty() { "Fitur Baru Lontar CLI" } else { idea };
+                            let ctx = db
+                                .as_ref()
+                                .and_then(|d| DocumentEngine::retrieve_context(d, &session.id, idea, 6).ok())
+                                .unwrap_or_default();
+                            let prompt = DocumentEngine::build_prd_prompt(idea, &ctx);
+                            if let Ok(reply) = agent.step(&mut session, &prompt).await {
+                                if DocumentEngine::write_artifact_file(Path::new("PRD.md"), &reply).is_ok() {
+                                    println!("{} Tersimpan ke PRD.md", "✔".green().bold());
+                                }
+                            }
+                            continue;
+                        }
+                        "/tasklist" => {
+                            let src = trimmed.trim_start_matches("/tasklist").trim();
+                            let content = if !src.is_empty() && Path::new(src).exists() {
+                                fs::read_to_string(src).unwrap_or_else(|_| src.to_string())
+                            } else if Path::new("PRD.md").exists() {
+                                fs::read_to_string("PRD.md").unwrap_or_else(|_| src.to_string())
+                            } else {
+                                src.to_string()
+                            };
+                            let prompt = DocumentEngine::build_tasklist_prompt(&content);
+                            if let Ok(reply) = agent.step(&mut session, &prompt).await {
+                                if DocumentEngine::write_artifact_file(Path::new("TASKLIST.md"), &reply).is_ok() {
+                                    println!("{} Tersimpan ke TASKLIST.md", "✔".green().bold());
                                 }
                             }
                             continue;
@@ -286,16 +418,66 @@ pub async fn run_workspace_tests(session_id: &str) {
     }
 }
 
+pub async fn handle_test_command(args: &TestArgs, cli: &Cli, config: &Config) -> Result<()> {
+    let session = get_or_create_session(cli, config)?;
+    run_workspace_tests(&session.id).await;
+
+    if args.coverage {
+        println!("\n{}", "📊 Mengukur Code Coverage dengan cargo-tarpaulin...".bold().cyan());
+        match std::process::Command::new("cargo")
+            .args(["tarpaulin", "--out", "Stdout"])
+            .output()
+        {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if out.status.success() {
+                    println!("{}", stdout);
+                    if let Ok(db) = Database::open_default() {
+                        let _ = db.insert_test_log(&DbTestLog {
+                            id: 0,
+                            session_id: session.id.clone(),
+                            test_name: "cargo_tarpaulin_coverage".to_string(),
+                            status: "PASS".to_string(),
+                            output: stdout.to_string(),
+                            duration_ms: 0,
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                        });
+                    }
+                } else {
+                    eprintln!(
+                        "{}\n{}",
+                        "⚠️ cargo-tarpaulin tidak tersedia atau gagal di platform ini (lihat stderr).".yellow(),
+                        stderr.dimmed()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "{} Gagal menjalankan cargo tarpaulin: {}. Install dengan: cargo install cargo-tarpaulin",
+                    "⚠️".yellow(),
+                    e
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn print_help() {
     println!("{}", "Perintah Interaktif LONTAR CLI:".bold().cyan());
-    println!("  /help               Tampilkan bantuan ini");
-    println!("  /clear              Bersihkan layar terminal");
-    println!("  /model              Lihat daftar provider & model AI yang tersedia");
-    println!("  /context            Lihat dokumen konteks yang tergrounding");
-    println!("  /context add <file> Ingest file (.pdf, .md, .txt) ke konteks sesi");
-    println!("  /test               Jalankan pengujian unit tes & catat ke SQLite");
-    println!("  /exit, /quit        Keluar dari sesi interaktif");
+    println!("  /help                   Tampilkan bantuan ini");
+    println!("  /clear                  Bersihkan layar terminal");
+    println!("  /model [provider/model] Lihat atau pindah model AI secara instan");
+    println!("  /context                Lihat dokumen konteks yang tergrounding");
+    println!("  /context add <file>     Ingest file (.pdf, .md, .txt) ke konteks sesi");
+    println!("  /context remove <file>  Hapus dokumen tertentu dari konteks sesi");
+    println!("  /study-guide [topik]    Generate berkas STUDY_GUIDE.md");
+    println!("  /prd [ide]              Generate berkas PRD.md");
+    println!("  /tasklist [sumber]      Generate berkas TASKLIST.md");
+    println!("  /test                   Jalankan pengujian unit tes & catat ke SQLite");
+    println!("  /exit, /quit            Keluar dari sesi interaktif");
     println!();
     println!("{}", "Fitur Pintar:".bold().yellow());
-    println!("  Ketik '@nama_file' di pesan untuk otomatis menyertakan konten file ke prompt.");
+    println!("  Ketik '@nama_file' di pesan untuk otomatis menyertakan konten file/PDF ke prompt.");
 }
