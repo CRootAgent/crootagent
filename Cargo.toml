@@ -1,6 +1,6 @@
 [package]
 name = "lontar"
-version = "4.0.0"
+version = "4.1.0"
 edition = "2021"
 authors = ["Ahmad Zakky Nurfauzan (NPM 714250028) <ahmadzakky2862@gmail.com>", "Izat Ibrahimovic Irawan (NPM 714250024)"]
 description = "Ultra-lightweight CLI AI Agent with NotebookLM document integration, universal free LLM routing, and OpenCode-inspired terminal UX"

@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 #[command(
     name = "lontar",
     author = "Ahmad Zakky Nurfauzan (NPM 714250028) & Izat Ibrahimovic Irawan (NPM 714250024)",
-    version = "4.0",
+    version = "4.1",
     about = "Ultra-lightweight CLI AI Agent with NotebookLM document integration, universal free LLM routing, and OpenCode-inspired terminal UX",
     long_about = "LONTAR CLI is an ultra-lightweight, resilient AI Agent built in Rust.\nFeatures deep document grounding (NotebookLM-in-terminal), instant access to universal free LLMs (Groq, Gemini, DeepSeek, OpenRouter, GitHub Models, SambaNova, Mistral, Ollama) with auto-failover, and OpenCode-inspired terminal UI."
 )]
@@ -204,9 +204,15 @@ pub enum ConfigCommands {
         /// Copy generated bundle string to clipboard
         #[arg(long)]
         copy: bool,
-        /// Render a scannable Unicode QR code in the terminal for Android import
+        /// Render a compact scannable Unicode QR code in the terminal for Android import
         #[arg(long)]
         qr: bool,
+        /// Export only the currently active provider (produces an even smaller QR code)
+        #[arg(long)]
+        active: bool,
+        /// Open a crisp 260px QR card in the local browser (auto-used when terminal window is too short)
+        #[arg(long)]
+        open: bool,
     },
     /// Import API keys & endpoints from a lontar1. text bundle or .lontar file
     Import {

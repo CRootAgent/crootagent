@@ -1,5 +1,12 @@
 # Changelog Lontar CLI
 
+## v4.1
+
+### Peningkatan & Perbaikan
+- **QR Code Jauh Lebih Ringkas (`lontar1z.` + `--active`):** Payload QR kini dikompresi raw-deflate sebelum enkripsi AES-256-GCM dan melepas field kosong/cache `/models`, sehingga ukuran QR terminal menyusut drastis dan langsung muat di jendela terminal normal tanpa perlu zoom-out. Tambahkan `--active` (atau `/qr <pin> active` di TUI) untuk QR paling kecil khusus provider utama.
+- **Perintah `/qr` di TUI & Render Kontras Tinggi:** Menambahkan slash command `/qr` dan entri Command Palette khusus QR dengan blok render hitam-putih kontras tinggi.
+- **Perbaikan Prompt PIN Terminal:** Memperbaiki perataan baris saat memasukkan ulang PIN pada mode raw terminal di `lontar config export`.
+
 ## v4.0
 
 ### Fitur Baru (Wave 3: Ekosistem & Power User)

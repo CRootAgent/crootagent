@@ -246,8 +246,8 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
     },
     SlashCommandDef {
         name: "/qr",
-        description: "Tampilkan QR Code & paket lontar1. ber-PIN untuk dipindai Lontar Android",
-        example: "/qr <pin_min_4>",
+        description: "Tampilkan QR Code ringkas (lontar1z.) untuk dipindai Lontar Android",
+        example: "/qr <pin_min_4> [active]",
     },
     SlashCommandDef {
         name: "/export-keys",

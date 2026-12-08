@@ -2344,37 +2344,40 @@ pub async fn run_tui_with_media(
                                 let (sender, text) = if parts.is_empty() {
                                     (
                                         "System".to_string(),
-                                        "Format: `/qr <pin_min_4>` atau `/export-keys <pin_min_4> [path_file.lontar]`\nContoh: `/qr 2468`\nQR Code & paket `lontar1.` akan tampil langsung di TUI dan disalin ke clipboard.".to_string(),
+                                        "Format: `/qr <pin_min_4> [active]` atau `/export-keys <pin_min_4> [path_file.lontar]`\nContoh: `/qr 2468` atau `/qr 2468 active` (QR paling kecil, hanya provider aktif).".to_string(),
                                     )
                                 } else {
                                     let pin = parts[0];
-                                    let out_path = parts.get(1).map(std::path::Path::new);
-                                    match app.export_keys_bundle(pin, out_path, true) {
-                                        Ok(bundle) => {
+                                    let only_active = parts.get(1).map(|s| s.eq_ignore_ascii_case("active") || *s == "--active").unwrap_or(false);
+                                    let out_path = if only_active { None } else { parts.get(1).map(std::path::Path::new) };
+                                    let export_res = if out_path.is_some() {
+                                        app.export_keys_bundle(pin, out_path, true).and_then(|full| {
+                                            let qr = export_compact_qr_bundle(&app.agent.config, pin, "tui", only_active)?;
+                                            Ok((full, qr))
+                                        })
+                                    } else {
+                                        export_compact_qr_bundle(&app.agent.config, pin, "tui", only_active)
+                                            .map(|compact| (compact.clone(), compact))
+                                    };
+                                    match export_res {
+                                        Ok((bundle, qr_payload)) => {
                                             let _ = copy_to_clipboard(&bundle);
                                             let file_note = out_path
                                                 .map(|p| format!("\n• Tersimpan di file: `{}`", p.display()))
                                                 .unwrap_or_default();
-                                            let (qr_source, compact_note) = if bundle.len() > 750 {
-                                                match export_compact_qr_bundle(&app.agent.config, pin, "tui") {
-                                                    Ok(compact) => (compact, " (mode ringkas khusus kunci API agar mudah dipindai)"),
-                                                    Err(_) => (bundle.clone(), ""),
-                                                }
-                                            } else {
-                                                (bundle.clone(), "")
-                                            };
-                                            let qr_block = match render_qr_unicode(&qr_source) {
+                                            let scope_note = if only_active { "hanya provider aktif" } else { "kompresi ringkas lontar1z." };
+                                            let qr_block = match render_qr_unicode(&qr_payload) {
                                                 Ok(qr) => format!(
-                                                    "\n\n**QR Code{} (pindai dari Lontar Android):**\n```qr\n{}\n```",
-                                                    compact_note, qr
+                                                    "\n\n**QR Code ({}):**\n```qr\n{}\n```",
+                                                    scope_note, qr
                                                 ),
-                                                Err(_) => "\n• (Paket terlalu panjang untuk QR; gunakan teks `lontar1.` atau berkas `.lontar`.)".to_string(),
+                                                Err(_) => "\n• (Paket terlalu panjang untuk QR; gunakan `/qr <pin> active` atau file `.lontar`.)".to_string(),
                                             };
                                             (
                                                 "System".to_string(),
                                                 format!(
-                                                    "✔ Paket kunci `lontar1.` berhasil dibuat & disalin ke clipboard!{}\n\n`{}`{}\n\n💡 Pindai QR atau tempel string ini + PIN yang sama di Lontar Web / Android (jika QR terpotong di jendela kecil, jalankan `lontar config export --qr` di terminal penuh).",
-                                                    file_note, bundle, qr_block
+                                                    "✔ Paket kunci berhasil dibuat & disalin ke clipboard!{}\n\n`{}`{}\n\n💡 Pindai QR ini dari Lontar Android + masukkan PIN yang sama. Gunakan `/qr {} active` untuk QR lebih kecil.",
+                                                    file_note, bundle, qr_block, pin
                                                 ),
                                             )
                                         }

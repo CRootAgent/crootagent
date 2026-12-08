@@ -8,7 +8,7 @@ use lontar::cli::ConfigCommands;
 use lontar::config::Config;
 use lontar::sync::{
     export_bundle_from_persisted_path, export_compact_qr_bundle_from_persisted_path,
-    import_bundle_source_to_path, render_qr_unicode, validate_pin,
+    import_bundle_source_to_path, render_qr_html_card, render_qr_unicode, validate_pin,
 };
 
 use super::mask_key;
@@ -29,11 +29,9 @@ fn read_secret_pin(prompt_label: &str) -> Result<String> {
         match event::read() {
             Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => match k.code {
                 KeyCode::Enter => {
-                    println!();
                     break Ok(pin);
                 }
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    println!();
                     break Err(anyhow::anyhow!("Dibatalkan pengguna."));
                 }
                 KeyCode::Backspace => {
@@ -50,6 +48,7 @@ fn read_secret_pin(prompt_label: &str) -> Result<String> {
     };
 
     let _ = disable_raw_mode();
+    println!();
     res
 }
 
@@ -146,9 +145,18 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
                 println!("\nGunakan: lontar config language <kode>  (contoh: lontar config language id)");
             }
         }
-        ConfigCommands::Export { out, pin, copy, qr } => {
+        ConfigCommands::Export { out, pin, copy, qr, active, open } => {
             let resolved_pin = resolve_pin(pin, true)?;
-            let bundle = export_bundle_from_persisted_path(&Config::config_path(), &resolved_pin, "cli")?;
+            let bundle = if qr || active || open {
+                export_compact_qr_bundle_from_persisted_path(
+                    &Config::config_path(),
+                    &resolved_pin,
+                    "cli",
+                    active,
+                )?
+            } else {
+                export_bundle_from_persisted_path(&Config::config_path(), &resolved_pin, "cli")?
+            };
             if let Some(ref path) = out {
                 std::fs::write(path, &bundle)
                     .with_context(|| format!("Gagal menyimpan paket kunci ke {:?}", path))?;
@@ -160,31 +168,86 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
             }
             if copy {
                 let _ = lontar::tui::clipboard::copy_to_clipboard(&bundle);
-                println!("{} Teks paket `lontar1.` disalin ke clipboard.", "✔".green().bold());
+                println!("{} Teks paket disalin ke clipboard.", "✔".green().bold());
             }
-            if qr {
-                let (qr_payload, is_compact) = if bundle.len() > 750 {
-                    match export_compact_qr_bundle_from_persisted_path(
-                        &Config::config_path(),
-                        &resolved_pin,
-                        "cli",
-                    ) {
-                        Ok(c) => (c, true),
-                        Err(_) => (bundle.clone(), false),
-                    }
-                } else {
-                    (bundle.clone(), false)
-                };
-                match render_qr_unicode(&qr_payload) {
+            if qr || open {
+                match render_qr_unicode(&bundle) {
                     Ok(ascii_qr) => {
-                        let note = if is_compact { " (mode ringkas kunci API)" } else { "" };
-                        println!(
-                            "\n{}",
-                            format!("Pindai QR ini dari Lontar Android (Impor lontar1. -> Pindai QR){}:", note)
+                        let qr_rows = ascii_qr.lines().count();
+                        let qr_cols = ascii_qr.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+                        let (term_cols, term_rows) = crossterm::terminal::size().unwrap_or((120, 40));
+                        let is_local_tty = io::stdout().is_terminal() && std::env::var("SSH_CONNECTION").is_err();
+                        let too_big_for_term = is_local_tty
+                            && (qr_rows + 5 > term_rows as usize || qr_cols + 2 > term_cols as usize);
+
+                        let scope_note = if active {
+                            "hanya provider aktif"
+                        } else {
+                            "kompresi ringkas lontar1z."
+                        };
+
+                        if open || too_big_for_term {
+                            if let Ok(html) = render_qr_html_card(
+                                &bundle,
+                                "Pindai QR ini dari kamera Lontar Android (Pindai QR) lalu masukkan PIN yang sama.",
+                            ) {
+                                let html_path = std::env::temp_dir().join("lontar-sync-qr.html");
+                                if std::fs::write(&html_path, html).is_ok() {
+                                    #[cfg(unix)]
+                                    {
+                                        use std::os::unix::fs::PermissionsExt;
+                                        let _ = std::fs::set_permissions(
+                                            &html_path,
+                                            std::fs::Permissions::from_mode(0o600),
+                                        );
+                                    }
+                                    let opened = open_local_file(&html_path);
+                                    if opened {
+                                        println!(
+                                            "{} QR Code 260px dibuka di browser ({}) agar tidak perlu zoom-out terminal.",
+                                            "✔".green().bold(),
+                                            scope_note
+                                        );
+                                    } else {
+                                        println!(
+                                            "{} Kartu QR tersimpan di {:?} (buka di browser untuk pindai).",
+                                            "ℹ".cyan().bold(),
+                                            html_path
+                                        );
+                                    }
+                                }
+                            }
+                            if !too_big_for_term {
+                                println!("\n{}", ascii_qr);
+                            } else {
+                                println!(
+                                    "{}",
+                                    format!(
+                                        "Info: QR terminal berukuran {}x{} sedangkan jendela Anda {}x{}. Pakai --active untuk QR terminal lebih kecil.",
+                                        qr_cols, qr_rows, term_cols, term_rows
+                                    )
+                                    .dimmed()
+                                );
+                            }
+                        } else {
+                            println!(
+                                "\n{}",
+                                format!(
+                                    "Pindai QR ini dari Lontar Android (Impor -> Pindai QR · {}):",
+                                    scope_note
+                                )
                                 .bold()
                                 .cyan()
-                        );
-                        println!("{}", ascii_qr);
+                            );
+                            println!("{}", ascii_qr);
+                            if !active {
+                                println!(
+                                    "{}",
+                                    "Tip: pakai --active untuk QR lebih kecil, atau --open untuk buka kartu QR 260px di browser."
+                                        .dimmed()
+                                );
+                            }
+                        }
                     }
                     Err(e) => {
                         println!("{} QR tidak dapat ditampilkan: {}", "!".yellow().bold(), e);
@@ -213,4 +276,32 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
         }
     }
     Ok(())
+}
+
+fn open_local_file(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
 }

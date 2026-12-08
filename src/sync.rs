@@ -5,16 +5,20 @@ use aes_gcm::{
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
+use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 
 use crate::config::{Config, CustomProviderConfig, RecentModelEntry};
 
 pub const SYNC_PREFIX: &str = "lontar1";
+pub const SYNC_PREFIX_Z: &str = "lontar1z";
 pub const SYNC_AAD: &[u8] = b"lontar-sync-v1";
+pub const SYNC_AAD_Z: &[u8] = b"lontar-sync-v1z";
 pub const SYNC_PBKDF2_ITERATIONS: u32 = 210_000;
 pub const MAX_BUNDLE_INPUT_BYTES: usize = 1_048_576;
 pub const MIN_PIN_CHARS: usize = 4;
@@ -46,6 +50,29 @@ pub struct SyncPayloadV1 {
     pub recent_models: Vec<RecentModelEntry>,
     pub synced_models: BTreeMap<String, Vec<String>>,
     pub hidden_models: Vec<RecentModelEntry>,
+}
+
+#[derive(Serialize)]
+struct CompactProviderEntry<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_url: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct CompactSyncPayloadV1<'a> {
+    v: u32,
+    source: &'a str,
+    default_provider: &'a str,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    providers: BTreeMap<String, CompactProviderEntry<'a>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    custom_providers: &'a BTreeMap<String, CustomProviderConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exa_api_key: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -220,30 +247,91 @@ pub fn export_bundle_from_config(config: &Config, pin: &str, source: &str) -> Re
     export_bundle_with_nonce(&payload, pin, &salt, &iv)
 }
 
-/// Export a compact `lontar1.` bundle containing only configured credentials & custom endpoints
-/// (omitting cached `/models` lists) so terminal QR codes stay low-density and reliably scannable.
-pub fn export_compact_qr_bundle(config: &Config, pin: &str, source: &str) -> Result<String> {
+/// Export a deflate-compressed compact `lontar1z.` bundle containing only configured credentials
+/// & custom endpoints (omitting cached `/models` lists and empty metadata) so terminal QR codes
+/// stay small, low-density, and scan cleanly without zooming out.
+pub fn export_compact_qr_bundle(
+    config: &Config,
+    pin: &str,
+    source: &str,
+    only_active: bool,
+) -> Result<String> {
+    validate_pin(pin)?;
     let mut payload = payload_from_config(config, source);
-    payload.providers.retain(|_, entry| {
-        entry.api_key.is_some() || entry.base_url.is_some()
+    let active_id = Config::canonical_provider_name(&payload.default_provider);
+    payload.exported_at.clear();
+    payload.providers.retain(|id, entry| {
+        let has_cred = entry.api_key.is_some() || entry.base_url.is_some();
+        has_cred && (!only_active || *id == active_id)
     });
+    if only_active {
+        payload.custom_providers.retain(|id, _| *id == active_id);
+        payload.exa_api_key = None;
+    }
     payload.synced_models.clear();
     payload.recent_models.clear();
     payload.hidden_models.clear();
+
+    let mut compact_providers = BTreeMap::new();
+    for (id, entry) in &payload.providers {
+        compact_providers.insert(
+            id.clone(),
+            CompactProviderEntry {
+                api_key: entry.api_key.as_deref(),
+                model: entry.model.as_deref(),
+                base_url: entry.base_url.as_deref(),
+            },
+        );
+    }
+    let compact_payload = CompactSyncPayloadV1 {
+        v: payload.v,
+        source: &payload.source,
+        default_provider: &payload.default_provider,
+        providers: compact_providers,
+        custom_providers: &payload.custom_providers,
+        exa_api_key: payload.exa_api_key.as_deref(),
+    };
+
+    let json_bytes = serde_json::to_vec(&compact_payload).context("Gagal serialize payload QR ringkas")?;
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(&json_bytes)?;
+    let compressed = encoder.finish()?;
+
     let mut salt = [0u8; 16];
     let mut iv = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut salt);
     rand::thread_rng().fill_bytes(&mut iv);
-    export_bundle_with_nonce(&payload, pin, &salt, &iv)
+
+    let key = derive_aes_key(pin, &salt);
+    let cipher = Aes256Gcm::new_from_slice(&key).context("Gagal inisialisasi cipher AES-256-GCM")?;
+    let nonce = Nonce::from_slice(&iv);
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: &compressed,
+                aad: SYNC_AAD_Z,
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("Gagal mengenkripsi paket QR Lontar"))?;
+
+    Ok(format!(
+        "{}.{}.{}.{}",
+        SYNC_PREFIX_Z,
+        URL_SAFE_NO_PAD.encode(salt),
+        URL_SAFE_NO_PAD.encode(iv),
+        URL_SAFE_NO_PAD.encode(&ciphertext)
+    ))
 }
 
 pub fn export_compact_qr_bundle_from_persisted_path(
     cfg_path: &std::path::Path,
     pin: &str,
     source: &str,
+    only_active: bool,
 ) -> Result<String> {
     let cfg = Config::load_persisted_from(cfg_path)?;
-    export_compact_qr_bundle(&cfg, pin, source)
+    export_compact_qr_bundle(&cfg, pin, source, only_active)
 }
 
 pub fn decode_bundle_to_payload(bundle: &str, pin: &str) -> Result<SyncPayloadV1> {
@@ -253,9 +341,10 @@ pub fn decode_bundle_to_payload(bundle: &str, pin: &str) -> Result<SyncPayloadV1
     }
     let trimmed = bundle.trim();
     let parts: Vec<&str> = trimmed.split('.').collect();
-    if parts.len() != 4 || parts[0] != SYNC_PREFIX {
+    if parts.len() != 4 || (parts[0] != SYNC_PREFIX && parts[0] != SYNC_PREFIX_Z) {
         bail!("PIN salah atau format paket Lontar tidak valid.");
     }
+    let is_compressed = parts[0] == SYNC_PREFIX_Z;
 
     let salt = URL_SAFE_NO_PAD
         .decode(parts[1])
@@ -275,15 +364,32 @@ pub fn decode_bundle_to_payload(bundle: &str, pin: &str) -> Result<SyncPayloadV1
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|_| anyhow::anyhow!("PIN salah atau format paket Lontar tidak valid."))?;
     let nonce = Nonce::from_slice(&iv);
-    let plaintext = cipher
+    let aad = if is_compressed { SYNC_AAD_Z } else { SYNC_AAD };
+    let decrypted = cipher
         .decrypt(
             nonce,
             Payload {
                 msg: &ciphertext,
-                aad: SYNC_AAD,
+                aad,
             },
         )
         .map_err(|_| anyhow::anyhow!("PIN salah atau format paket Lontar tidak valid."))?;
+
+    let plaintext = if is_compressed {
+        let mut decoder = DeflateDecoder::new(&decrypted[..]);
+        let mut out = Vec::new();
+        decoder
+            .by_ref()
+            .take((MAX_BUNDLE_INPUT_BYTES + 1) as u64)
+            .read_to_end(&mut out)
+            .map_err(|_| anyhow::anyhow!("Data terkompresi paket Lontar rusak."))?;
+        if out.len() > MAX_BUNDLE_INPUT_BYTES {
+            bail!("Payload hasil dekompresi melebihi batas 1 MiB.");
+        }
+        out
+    } else {
+        decrypted
+    };
 
     let payload: SyncPayloadV1 = serde_json::from_slice(&plaintext)
         .map_err(|_| anyhow::anyhow!("Payload konfigurasi di dalam paket Lontar rusak."))?;
@@ -621,9 +727,9 @@ pub fn render_qr_unicode(data: &str) -> Result<String> {
     };
 
     let mut out = String::new();
-    let mut y: isize = -2;
-    while y <= width as isize + 1 {
-        for x in -2..=(width as isize + 1) {
+    let mut y: isize = -1;
+    while y <= width as isize {
+        for x in -1..=(width as isize) {
             let top = is_dark(x, y);
             let bot = is_dark(x, y + 1);
             let ch = match (top, bot) {
@@ -640,6 +746,38 @@ pub fn render_qr_unicode(data: &str) -> Result<String> {
     Ok(out.trim_end_matches('\n').to_string())
 }
 
+/// Render a standalone crisp 260x260 HTML/SVG QR card for local browser viewing when a terminal window is too small.
+pub fn render_qr_html_card(data: &str, subtitle: &str) -> Result<String> {
+    use qrcode::{Color as QrColor, EcLevel, QrCode};
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        bail!("Data QR kosong.");
+    }
+    let code = QrCode::with_error_correction_level(trimmed.as_bytes(), EcLevel::L)
+        .map_err(|e| anyhow::anyhow!("Paket terlalu panjang untuk QR code ({})", e))?;
+    let w = code.width();
+    let quiet = 4usize;
+    let total = w + quiet * 2;
+    let mut rects = String::with_capacity(w * w * 18);
+    for y in 0..w {
+        for x in 0..w {
+            if code[(x, y)] == QrColor::Dark {
+                rects.push_str(&format!(
+                    "<rect x=\"{}\" y=\"{}\" width=\"1\" height=\"1\"/>",
+                    x + quiet,
+                    y + quiet
+                ));
+            }
+        }
+    }
+    Ok(format!(
+        "<!doctype html><html lang=\"id\"><head><meta charset=\"utf-8\"><title>Lontar Sync QR</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#111215;color:#f5efe6;font-family:system-ui,-apple-system,sans-serif}}.card{{background:#1b1d22;border:1px solid #2e323c;border-radius:18px;padding:24px 28px;text-align:center;max-width:340px}}svg{{display:block;margin:14px auto;background:#fff;border-radius:12px}}h1{{font-size:17px;margin:0 0 6px}}p{{font-size:12px;color:#b8b0a4;margin:8px 0 0;line-height:1.45}}</style></head><body><div class=\"card\"><h1>Lontar Sync QR</h1><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {t} {t}\" width=\"260\" height=\"260\" shape-rendering=\"crispEdges\"><rect width=\"{t}\" height=\"{t}\" fill=\"#fff\"/><g fill=\"#111215\">{rects}</g></svg><p>{sub}</p></div></body></html>",
+        t = total,
+        rects = rects,
+        sub = subtitle
+    ))
+}
+
 #[cfg(test)]
 mod qr_tests {
     use super::*;
@@ -653,22 +791,32 @@ mod qr_tests {
     }
 
     #[test]
-    fn compact_qr_bundle_strips_synced_models_and_roundtrips() {
+    fn compact_qr_bundle_compresses_strips_synced_models_and_roundtrips() {
         let mut cfg = Config::default();
+        cfg.default_provider = "groq".to_string();
         cfg.groq_api_key = Some("gsk_test_123456".to_string());
+        cfg.gemini_api_key = Some("AIza_test_654321".to_string());
         cfg.synced_models.insert(
             "openrouter".to_string(),
             (0..150).map(|i| format!("vendor/model-long-name-{}", i)).collect(),
         );
         let full = export_bundle_from_config(&cfg, "2468", "cli").unwrap();
-        let compact = export_compact_qr_bundle(&cfg, "2468", "cli").unwrap();
+        let compact = export_compact_qr_bundle(&cfg, "2468", "cli", false).unwrap();
+        let active_only = export_compact_qr_bundle(&cfg, "2468", "cli", true).unwrap();
+        assert!(compact.starts_with("lontar1z."));
         assert!(compact.len() < full.len());
+        assert!(active_only.len() < compact.len());
+
         let decoded = decode_bundle_to_payload(&compact, "2468").unwrap();
         assert_eq!(
             decoded.providers.get("groq").and_then(|p| p.api_key.as_deref()),
             Some("gsk_test_123456")
         );
         assert!(decoded.synced_models.is_empty());
+
+        let decoded_active = decode_bundle_to_payload(&active_only, "2468").unwrap();
+        assert!(decoded_active.providers.contains_key("groq"));
+        assert!(!decoded_active.providers.contains_key("gemini"));
         assert!(render_qr_unicode(&compact).is_ok());
     }
 }
