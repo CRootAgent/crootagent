@@ -75,7 +75,7 @@ impl DocumentEngine {
         let file_hash = Self::compute_sha256(&path)?;
         let path_lossy = path.to_string_lossy().to_string();
 
-        if let Some(existing) = db.find_document_by_path(session_id, &path_lossy)? {
+        if let Some(existing) = db.find_document_by_exact_path(session_id, &path_lossy)? {
             if !existing.file_hash.is_empty() && existing.file_hash == file_hash {
                 return Ok(existing);
             }

@@ -77,25 +77,27 @@ pub fn get_or_create_session(cli: &Cli, config: &Config) -> Result<Session> {
         }
     }
 
-    if let Some(id_or_prefix) = &cli.session {
-        SessionStore::load(id_or_prefix)
+    let sess = if let Some(id_or_prefix) = &cli.session {
+        SessionStore::load(id_or_prefix)?
     } else if cli.r#continue {
         let list = SessionStore::list().unwrap_or_default();
         if let Some(recent) = list.first() {
             if let Ok(sess) = SessionStore::load(&recent.id) {
+                ensure_session_in_db(&sess);
                 return Ok(sess);
             }
         }
-        create_and_register_session(provider, model)
+        return create_and_register_session(provider, model);
     } else {
-        create_and_register_session(provider, model)
-    }
+        return create_and_register_session(provider, model);
+    };
+    ensure_session_in_db(&sess);
+    Ok(sess)
 }
 
-fn create_and_register_session(provider: String, model: String) -> Result<Session> {
-    let sess = SessionStore::create(None, provider, model)?;
+fn ensure_session_in_db(sess: &Session) {
     if let Ok(db) = Database::open_default() {
-        let _ = db.insert_session(&DbSession {
+        let _ = db.ensure_session(&DbSession {
             id: sess.id.clone(),
             name: sess.name.clone(),
             created_at: sess.created_at.to_rfc3339(),
@@ -105,6 +107,11 @@ fn create_and_register_session(provider: String, model: String) -> Result<Sessio
             total_tokens: 0,
         });
     }
+}
+
+fn create_and_register_session(provider: String, model: String) -> Result<Session> {
+    let sess = SessionStore::create(None, provider, model)?;
+    ensure_session_in_db(&sess);
     Ok(sess)
 }
 

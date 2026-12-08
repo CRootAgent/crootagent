@@ -131,3 +131,78 @@ fn test_db_test_logs() {
     assert_eq!(logs[0].test_name, "test_cargo_coverage");
     assert_eq!(logs[0].status, "PASS");
 }
+
+#[test]
+fn test_ensure_session_same_basename_ingest_and_empty_delete_guard() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("legacy.db");
+
+    // Simulate pre-Modul-B SQLite table without `file_hash` column
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw legacy db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                total_tokens INTEGER DEFAULT 0
+            );
+            CREATE TABLE documents (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                file_type TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                chunk_count INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
+            "#,
+        )
+        .expect("create legacy schema");
+    }
+
+    // Opening with Database::open migrates `file_hash` seamlessly
+    let db = Database::open(db_path).expect("migrate legacy db");
+    let sess = DbSession {
+        id: "sess-loaded-json".to_string(),
+        name: "Loaded Session".to_string(),
+        created_at: "2026-12-08T00:00:00Z".to_string(),
+        updated_at: "2026-12-08T00:00:00Z".to_string(),
+        provider: "groq".to_string(),
+        model: "llama-3.3-70b-versatile".to_string(),
+        total_tokens: 0,
+    };
+    db.ensure_session(&sess).expect("first ensure_session");
+    db.ensure_session(&sess).expect("idempotent ensure_session");
+
+    // Two files sharing the same filename in distinct folders must both persist
+    let dir_a = dir.path().join("mod_a");
+    let dir_b = dir.path().join("mod_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let file_a = dir_a.join("README.md");
+    let file_b = dir_b.join("README.md");
+    std::fs::write(&file_a, "Dokumen modul A").unwrap();
+    std::fs::write(&file_b, "Dokumen modul B").unwrap();
+
+    lontar::document::DocumentEngine::ingest_file(&db, &sess.id, file_a.to_str().unwrap())
+        .expect("ingest dir_a/README.md");
+    lontar::document::DocumentEngine::ingest_file(&db, &sess.id, file_b.to_str().unwrap())
+        .expect("ingest dir_b/README.md");
+    assert_eq!(db.list_documents(&sess.id).unwrap().len(), 2);
+
+    // Empty delete needle must not delete any document
+    assert!(!db.delete_document(&sess.id, "   ").unwrap());
+    assert_eq!(db.list_documents(&sess.id).unwrap().len(), 2);
+
+    // Deleting by exact path removes only the targeted file
+    assert!(db.delete_document(&sess.id, file_a.to_str().unwrap()).unwrap());
+    let remaining = db.list_documents(&sess.id).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].file_path, file_b.to_str().unwrap());
+}

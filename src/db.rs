@@ -245,6 +245,25 @@ impl Database {
         Ok(())
     }
 
+    /// Idempotently register a session row so foreign-key inserts (documents, media) succeed
+    /// for sessions loaded from JSON or created before SQLite synchronization.
+    pub fn ensure_session(&self, session: &DbSession) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO sessions (id, name, created_at, updated_at, provider, model, total_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                session.id,
+                session.name,
+                session.created_at,
+                session.updated_at,
+                session.provider,
+                session.model,
+                session.total_tokens
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn get_session(&self, id: &str) -> Result<Option<DbSession>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, created_at, updated_at, provider, model, total_tokens
@@ -371,33 +390,48 @@ impl Database {
         Ok(list)
     }
 
+    pub fn find_document_by_exact_path(&self, session_id: &str, file_path: &str) -> Result<Option<DbDocument>> {
+        let docs = self.list_documents(session_id)?;
+        Ok(docs.into_iter().find(|d| d.file_path == file_path))
+    }
+
     pub fn find_document_by_path(&self, session_id: &str, file_path: &str) -> Result<Option<DbDocument>> {
         let docs = self.list_documents(session_id)?;
+        if let Some(exact) = docs.iter().find(|d| d.file_path == file_path) {
+            return Ok(Some(exact.clone()));
+        }
         let target_name = std::path::Path::new(file_path)
             .file_name()
             .map(|n| n.to_string_lossy().to_string());
         Ok(docs.into_iter().find(|d| {
-            d.file_path == file_path
-                || target_name.as_deref().map_or(false, |name| {
-                    std::path::Path::new(&d.file_path)
-                        .file_name()
-                        .map(|dn| dn.to_string_lossy() == name)
-                        .unwrap_or(false)
-                })
+            target_name.as_deref().map_or(false, |name| {
+                std::path::Path::new(&d.file_path)
+                    .file_name()
+                    .map(|dn| dn.to_string_lossy() == name)
+                    .unwrap_or(false)
+            })
         }))
     }
 
     pub fn delete_document(&self, session_id: &str, id_or_path: &str) -> Result<bool> {
+        let needle = id_or_path.trim();
+        if needle.is_empty() {
+            return Ok(false);
+        }
         let docs = self.list_documents(session_id)?;
-        let target_doc = docs.into_iter().find(|d| {
-            d.id == id_or_path
-                || d.id.starts_with(id_or_path)
-                || d.file_path == id_or_path
-                || std::path::Path::new(&d.file_path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy() == id_or_path)
-                    .unwrap_or(false)
-        });
+        let target_doc = docs
+            .iter()
+            .find(|d| d.id == needle || d.file_path == needle)
+            .or_else(|| {
+                docs.iter().find(|d| {
+                    std::path::Path::new(&d.file_path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy() == needle)
+                        .unwrap_or(false)
+                })
+            })
+            .or_else(|| docs.iter().find(|d| d.id.starts_with(needle)))
+            .cloned();
 
         if let Some(doc) = target_doc {
             self.conn.execute("DELETE FROM document_chunks WHERE document_id = ?1", params![doc.id])?;

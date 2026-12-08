@@ -318,6 +318,15 @@ impl TuiApp {
         let mut grounded_docs = Vec::new();
         let mut session_media = Vec::new();
         if let Ok(db) = Database::open_default() {
+            let _ = db.ensure_session(&DbSession {
+                id: session.id.clone(),
+                name: session.name.clone(),
+                created_at: session.created_at.to_rfc3339(),
+                updated_at: session.updated_at.to_rfc3339(),
+                provider: session.provider.clone(),
+                model: session.model.clone(),
+                total_tokens: 0,
+            });
             if let Ok(docs) = db.list_documents(&session.id) {
                 for d in docs {
                     grounded_docs.push((d.file_path, d.file_type, d.chunk_count));
@@ -968,6 +977,17 @@ impl TuiApp {
         self.active_provider = loaded.provider.clone();
         self.active_model = loaded.model.clone();
         self.agent.update_provider(&loaded.provider, Some(&loaded.model));
+        if let Ok(db) = Database::open_default() {
+            let _ = db.ensure_session(&DbSession {
+                id: loaded.id.clone(),
+                name: loaded.name.clone(),
+                created_at: loaded.created_at.to_rfc3339(),
+                updated_at: loaded.updated_at.to_rfc3339(),
+                provider: loaded.provider.clone(),
+                model: loaded.model.clone(),
+                total_tokens: 0,
+            });
+        }
         self.refresh_docs();
         let restored_draft = self.session_drafts.get(&loaded.id).cloned().unwrap_or_default();
         self.cursor_position = restored_draft.chars().count();
@@ -1310,6 +1330,15 @@ impl TuiApp {
             self.pending_media.push(att.clone());
         }
         if let Ok(db) = Database::open_default() {
+            let _ = db.ensure_session(&DbSession {
+                id: self.session.id.clone(),
+                name: self.session.name.clone(),
+                created_at: self.session.created_at.to_rfc3339(),
+                updated_at: self.session.updated_at.to_rfc3339(),
+                provider: self.session.provider.clone(),
+                model: self.session.model.clone(),
+                total_tokens: 0,
+            });
             let _ = db.insert_media_asset(&DbMediaAsset {
                 id: Uuid::new_v4().to_string(),
                 session_id: self.session.id.clone(),
