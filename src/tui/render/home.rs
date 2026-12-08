@@ -60,7 +60,7 @@ pub(crate) fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
     // 1A. Top Folio Bar (responsive width, never clips mid-char)
     let lang = app.ui_lang();
     let cwd = TuiApp::cwd_name();
-    let branch = TuiApp::git_branch().unwrap_or_else(|| "main".to_string());
+    let branch = TuiApp::git_branch();
     let perm = app.agent.effective_permission();
     let top_block = Block::default()
         .borders(Borders::ALL)
@@ -71,7 +71,10 @@ pub(crate) fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
     f.render_widget(top_block, chunks[0]);
 
     let left_prefix_w = format!(" ✦ LONTAR v{} · Naskah Folio  ", env!("CARGO_PKG_VERSION")).chars().count();
-    let left_loc = format!("~/{} ({})", cwd, branch);
+    let left_loc = match branch {
+        Some(ref b) => format!("~/{} ({})", cwd, b),
+        None => format!("~/{}", cwd),
+    };
     let max_model_w = (top_inner.width as usize / 3).max(14);
     let shown_model = truncate_text(&app.active_model, max_model_w);
     let perm_word = i18n::tr(lang, TextKey::PermLabel);

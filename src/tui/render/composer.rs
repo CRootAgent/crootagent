@@ -228,7 +228,14 @@ pub(crate) fn render_input_card(f: &mut Frame, app: &TuiApp, card_area: Rect) {
         };
 
         let chars: Vec<char> = display_input.chars().collect();
-        let cur_pos = app.cursor_position.min(chars.len());
+        let newline_shift = app
+            .input
+            .chars()
+            .take(app.cursor_position)
+            .filter(|&c| c == '\n')
+            .count()
+            * 2;
+        let cur_pos = (app.cursor_position + newline_shift).min(chars.len());
         let total_chars = chars.len();
         let avail_width = (inner.width as usize).saturating_sub(prefix_w + 2).max(10);
 

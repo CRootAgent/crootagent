@@ -15,13 +15,12 @@ use std::process::Command;
 use std::time::Instant;
 
 use crate::config::{Config, PermissionMode, SkillActivation};
-use crate::db::{Database, DbMediaAsset};
+use crate::db::Database;
 use crate::document::DocumentEngine;
 use crate::i18n::UiLang;
 use crate::media::{MediaEngine, MediaKind};
 use crate::session::Session;
 use crate::skills;
-use uuid::Uuid;
 
 use super::clipboard::{copy_to_clipboard, open_url_in_browser, truncate_text};
 use super::guide::{format_api_error, get_provider_guide};
@@ -195,7 +194,7 @@ pub async fn run_tui_with_media(
                     app.armed_time = None;
                     app.pending_confirm = None;
 
-                    let mut should_auto_dequeue = false;
+                    let should_auto_dequeue;
 
                     match completed {
                         BgTaskOutput::Chat { reply, reasoning, usage, session, failover } => {
@@ -381,7 +380,7 @@ pub async fn run_tui_with_media(
                             app.api_error = Some(formatted.clone());
                             app.messages.push(ChatMessageItem {
                                 sender: "Error".to_string(),
-                                text: formatted,
+                                text: format!("{}\n\nKetik `/retry` untuk mengulangi prompt terakhir.", formatted),
                                 reasoning: None,
                                 tokens: None,
                                 mode_name: app.mode.name().to_string(),
@@ -389,6 +388,7 @@ pub async fn run_tui_with_media(
                                 model_info: format!("{} {}", app.active_model, app.active_provider),
                             });
                             app.scroll_to_bottom();
+                            should_auto_dequeue = true;
                         }
                         BgTaskOutput::Progress(_)
                         | BgTaskOutput::StreamDelta { .. }
@@ -660,10 +660,7 @@ pub async fn run_tui_with_media(
                                 if let Some(h) = active_task.take() {
                                     h.abort();
                                 }
-                                app.is_loading = false;
-                                app.loading_started_at = None;
-                                app.interrupt_armed = false;
-                                app.armed_time = None;
+                                app.reset_active_generation_state();
                                 app.messages.push(ChatMessageItem {
                                     sender: "Lontar".to_string(),
                                     text: "· interrupted".to_string(),
@@ -680,10 +677,7 @@ pub async fn run_tui_with_media(
                             if let Some(h) = active_task.take() {
                                 h.abort();
                             }
-                            app.is_loading = false;
-                            app.loading_started_at = None;
-                            app.interrupt_armed = false;
-                            app.armed_time = None;
+                            app.reset_active_generation_state();
                             app.messages.push(ChatMessageItem {
                                 sender: "Lontar".to_string(),
                                 text: "· interrupted".to_string(),
@@ -780,22 +774,36 @@ pub async fn run_tui_with_media(
                                 app.scroll_down(2);
                             }
                         }
+                        (KeyModifiers::CONTROL, KeyCode::Char('a')) => {
+                            app.cursor_position = 0;
+                        }
+                        (KeyModifiers::CONTROL, KeyCode::Char('e')) => {
+                            app.cursor_position = app.input_char_len();
+                        }
+                        (KeyModifiers::CONTROL, KeyCode::Char('w')) => {
+                            app.delete_word_before_cursor();
+                        }
+                        (KeyModifiers::ALT, KeyCode::Left) => {
+                            app.move_cursor_word_left();
+                        }
+                        (KeyModifiers::ALT, KeyCode::Right) => {
+                            app.move_cursor_word_right();
+                        }
                         (_, KeyCode::Left) => {
                             if app.cursor_position > 0 {
                                 app.cursor_position -= 1;
                             }
                         }
                         (_, KeyCode::Right) => {
-                            if app.cursor_position < app.input.len() {
+                            if app.cursor_position < app.input_char_len() {
                                 app.cursor_position += 1;
                             }
                         }
                         (_, KeyCode::Backspace) => {
-                            if app.cursor_position > 0 {
-                                app.input.remove(app.cursor_position - 1);
-                                app.cursor_position -= 1;
-                                app.at_selected_index = 0;
-                            }
+                            app.delete_char_before_cursor();
+                        }
+                        (_, KeyCode::Delete) => {
+                            app.delete_char_at_cursor();
                         }
                         (_, KeyCode::Enter) => {
                             let (_, at_matches) = app.get_matching_at_files();
@@ -832,9 +840,9 @@ pub async fn run_tui_with_media(
                         }
                         (_, KeyCode::Char(c)) => {
                             if let Some(ch) = resolve_char_with_shift(KeyCode::Char(c), key.modifiers) {
-                                app.input.insert(app.cursor_position, ch);
-                                app.cursor_position += 1;
-                                app.at_selected_index = 0;
+                                let mut buf = [0u8; 4];
+                                let s = ch.encode_utf8(&mut buf);
+                                app.insert_text_at_cursor(s);
                             }
                         }
                         _ => {}
@@ -957,8 +965,16 @@ pub async fn run_tui_with_media(
                                         app.cursor_position = app.input.len();
                                     }
                                     "clear" => {
-                                        app.messages.clear();
-                                        app.scroll_to_bottom();
+                                        app.clear_conversation_history();
+                                    }
+                                    "retry_last" => {
+                                        app.input = "/retry".to_string();
+                                        app.cursor_position = app.input_char_len();
+                                    }
+                                    "edit_last" => {
+                                        if app.prepare_edit_last_user_prompt().is_none() {
+                                            app.set_clipboard_notice("Belum ada prompt user sebelumnya untuk diedit.");
+                                        }
                                     }
                                     "exit" => {
                                         app.should_quit = true;
@@ -1348,13 +1364,26 @@ pub async fn run_tui_with_media(
                         }
                         (_, KeyCode::Backspace) => {
                             if app.connect_cursor_position > 0 {
-                                app.connect_api_key_input.remove(app.connect_cursor_position - 1);
+                                let end_b = super::state::char_to_byte_idx(
+                                    &app.connect_api_key_input,
+                                    app.connect_cursor_position,
+                                );
+                                let start_b = super::state::char_to_byte_idx(
+                                    &app.connect_api_key_input,
+                                    app.connect_cursor_position - 1,
+                                );
+                                app.connect_api_key_input.replace_range(start_b..end_b, "");
                                 app.connect_cursor_position -= 1;
                             }
                         }
                         (_, KeyCode::Char(c)) => {
                             if let Some(ch) = resolve_char_with_shift(KeyCode::Char(c), key.modifiers) {
-                                app.connect_api_key_input.insert(app.connect_cursor_position, ch);
+                                let byte_idx = super::state::char_to_byte_idx(
+                                    &app.connect_api_key_input,
+                                    app.connect_cursor_position,
+                                );
+                                let mut buf = [0u8; 4];
+                                app.connect_api_key_input.insert_str(byte_idx, ch.encode_utf8(&mut buf));
                                 app.connect_cursor_position += 1;
                             }
                         }
@@ -1598,9 +1627,16 @@ pub async fn run_tui_with_media(
                         app.open_media_modal();
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('l')) => {
-                        app.messages.clear();
-                        app.clear_selection();
-                        app.scroll_to_bottom();
+                        app.clear_conversation_history();
+                    }
+                    (KeyModifiers::CONTROL, KeyCode::Char('a')) => {
+                        app.cursor_position = 0;
+                    }
+                    (KeyModifiers::CONTROL, KeyCode::Char('e')) => {
+                        app.cursor_position = app.input_char_len();
+                    }
+                    (KeyModifiers::CONTROL, KeyCode::Char('w')) => {
+                        app.delete_word_before_cursor();
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('y')) => {
                         let sel = app.extract_selected_chat_text();
@@ -1642,8 +1678,7 @@ pub async fn run_tui_with_media(
                     | (KeyModifiers::CONTROL, KeyCode::Enter)
                     | (KeyModifiers::CONTROL, KeyCode::Char('j'))
                     | (_, KeyCode::Char('\n')) => {
-                        app.input.insert(app.cursor_position, '\n');
-                        app.cursor_position += 1;
+                        app.insert_text_at_cursor("\n");
                     }
                     (_, KeyCode::Up) => {
                         let (_, at_matches) = app.get_matching_at_files();
@@ -1660,7 +1695,7 @@ pub async fn run_tui_with_media(
                             } else {
                                 app.slash_selected_index = slash_matches.len() - 1;
                             }
-                        } else if app.input.is_empty() {
+                        } else if !app.history_prev() && app.input.is_empty() {
                             app.scroll_up(2);
                         }
                     }
@@ -1671,7 +1706,7 @@ pub async fn run_tui_with_media(
                             app.at_selected_index = (app.at_selected_index + 1) % at_matches.len();
                         } else if !slash_matches.is_empty() {
                             app.slash_selected_index = (app.slash_selected_index + 1) % slash_matches.len();
-                        } else if app.input.is_empty() {
+                        } else if !app.history_next() && app.input.is_empty() {
                             app.scroll_down(2);
                         }
                     }
@@ -1681,13 +1716,19 @@ pub async fn run_tui_with_media(
                     (_, KeyCode::PageDown) => {
                         app.scroll_down(8);
                     }
+                    (KeyModifiers::ALT, KeyCode::Left) => {
+                        app.move_cursor_word_left();
+                    }
+                    (KeyModifiers::ALT, KeyCode::Right) => {
+                        app.move_cursor_word_right();
+                    }
                     (_, KeyCode::Left) => {
                         if app.cursor_position > 0 {
                             app.cursor_position -= 1;
                         }
                     }
                     (_, KeyCode::Right) => {
-                        if app.cursor_position < app.input.len() {
+                        if app.cursor_position < app.input_char_len() {
                             app.cursor_position += 1;
                         }
                     }
@@ -1695,25 +1736,23 @@ pub async fn run_tui_with_media(
                         app.cursor_position = 0;
                     }
                     (_, KeyCode::End) => {
-                        app.cursor_position = app.input.len();
+                        app.cursor_position = app.input_char_len();
                     }
                     (_, KeyCode::Backspace) => {
-                        if app.cursor_position > 0 {
-                            app.input.remove(app.cursor_position - 1);
-                            app.cursor_position -= 1;
-                            app.slash_selected_index = 0;
-                            app.at_selected_index = 0;
-                        }
+                        app.delete_char_before_cursor();
+                    }
+                    (_, KeyCode::Delete) => {
+                        app.delete_char_at_cursor();
                     }
                     // Enter submits prompt (with @file completion, slash completion, & '\' line continuation)
                     (_, KeyCode::Enter) => {
                         if app.input.ends_with('\\') {
                             app.input.pop();
-                            if app.cursor_position > app.input.len() {
-                                app.cursor_position = app.input.len();
+                            let max_c = app.input_char_len();
+                            if app.cursor_position > max_c {
+                                app.cursor_position = max_c;
                             }
-                            app.input.insert(app.cursor_position, '\n');
-                            app.cursor_position += 1;
+                            app.insert_text_at_cursor("\n");
                             continue;
                         }
 
@@ -1752,7 +1791,61 @@ pub async fn run_tui_with_media(
                             if trimmed == "/exit" || trimmed == "/quit" {
                                 app.should_quit = true;
                             } else if trimmed == "/clear" {
-                                app.messages.clear();
+                                app.clear_conversation_history();
+                            } else if trimmed == "/retry" || trimmed == "/regenerate" {
+                                if let Some((retry_prompt, retry_media)) = app.prepare_retry_or_regenerate() {
+                                    app.last_submitted_prompt = Some((retry_prompt.clone(), retry_media.clone()));
+                                    let current_mode_name = app.mode.name().to_string();
+                                    let current_mode_color = app.mode.color();
+                                    let current_model_info = format!("{} {}", app.active_model, app.active_provider);
+                                    app.messages.push(ChatMessageItem {
+                                        sender: "User".to_string(),
+                                        text: retry_prompt.clone(),
+                                        mode_name: current_mode_name,
+                                        mode_color: current_mode_color,
+                                        model_info: current_model_info,
+                                        reasoning: None,
+                                        tokens: None,
+                                    });
+                                    app.scroll_to_bottom();
+                                    app.is_loading = true;
+                                    app.loading_started_at = Some(Instant::now());
+                                    app.interrupt_armed = false;
+                                    app.armed_time = None;
+                                    active_task = Some(spawn_agent_task_with_media(
+                                        task_tx.clone(),
+                                        app.agent.clone(),
+                                        app.session.clone(),
+                                        retry_prompt,
+                                        retry_media,
+                                        app.mode.name().to_string(),
+                                        None,
+                                    ));
+                                } else {
+                                    app.messages.push(ChatMessageItem {
+                                        sender: "System".to_string(),
+                                        text: "Belum ada percakapan terakhir untuk diulang.".to_string(),
+                                        reasoning: None,
+                                        tokens: None,
+                                        mode_name: app.mode.name().to_string(),
+                                        mode_color: app.mode.color(),
+                                        model_info: format!("{} {}", app.active_model, app.active_provider),
+                                    });
+                                }
+                            } else if trimmed == "/edit" {
+                                if app.prepare_edit_last_user_prompt().is_some() {
+                                    app.set_clipboard_notice("Prompt terakhir dimuat ke input untuk diedit.");
+                                } else {
+                                    app.messages.push(ChatMessageItem {
+                                        sender: "System".to_string(),
+                                        text: "Belum ada prompt user terakhir untuk diedit.".to_string(),
+                                        reasoning: None,
+                                        tokens: None,
+                                        mode_name: app.mode.name().to_string(),
+                                        mode_color: app.mode.color(),
+                                        model_info: format!("{} {}", app.active_model, app.active_provider),
+                                    });
+                                }
                             } else if trimmed == "/compact" {
                                 active_task = Some(spawn_compact_task(task_tx.clone(), &mut app));
                             } else if trimmed == "/undo" {
@@ -2739,26 +2832,16 @@ pub async fn run_tui_with_media(
                     tokens: None,
                                         });
                                     } else if MediaEngine::detect_kind(&file_path_buf).is_some() {
-                                        match MediaEngine::probe(&file_path_buf) {
-                                            Ok(meta) => {
-                                                if let Ok(db) = Database::open_default() {
-                                                    let _ = db.insert_media_asset(&DbMediaAsset {
-                                                        id: Uuid::new_v4().to_string(),
-                                                        session_id: app.session.id.clone(),
-                                                        file_path: path_str.clone(),
-                                                        media_kind: meta.kind.as_str().to_string(),
-                                                        mime_type: meta.mime_type.clone(),
-                                                        file_size: meta.size_bytes as i64,
-                                                        duration_secs: meta.duration_secs,
-                                                        width: meta.width.map(|w| w as i64),
-                                                        height: meta.height.map(|h| h as i64),
-                                                        created_at: chrono::Utc::now().to_rfc3339(),
-                                                    });
-                                                }
-                                                let _ = app.attach_media_path(&file_path_buf);
+                                        match app.attach_media_path(&file_path_buf) {
+                                            Ok(att) => {
+                                                let summary = att
+                                                    .metadata
+                                                    .as_ref()
+                                                    .map(|m| m.summary_line())
+                                                    .unwrap_or_else(|| att.path.clone());
                                                 app.messages.push(ChatMessageItem {
                                                     sender: "System".to_string(),
-                                                    text: format!("✔ Media terdaftar & dilampirkan: {} (tekan `Ctrl+G` untuk preview)", meta.summary_line()),
+                                                    text: format!("✔ Media terdaftar & dilampirkan: {} (tekan `Ctrl+G` untuk preview)", summary),
                                                     mode_name: app.mode.name().to_string(),
                                                     mode_color: app.mode.color(),
                                                     model_info: format!("{} {}", app.active_model, app.active_provider),
@@ -2839,6 +2922,7 @@ pub async fn run_tui_with_media(
                                                         });
                                                         app.scroll_to_bottom();
                                                         app.is_loading = true;
+                                                        app.loading_started_at = Some(Instant::now());
                                                         app.interrupt_armed = false;
                                                         app.armed_time = None;
 
@@ -3051,6 +3135,8 @@ pub async fn run_tui_with_media(
                             } else {
                                 // Normal User Message (Preserves exact mode & pending media attachments)
                                 let pending_attachments = std::mem::take(&mut app.pending_media);
+                                app.record_prompt_history(&trimmed);
+                                app.last_submitted_prompt = Some((trimmed.clone(), pending_attachments.clone()));
                                 app.ensure_session_title_from_prompt(&trimmed);
                                 let current_mode_name = app.mode.name().to_string();
                                 let current_mode_color = app.mode.color();

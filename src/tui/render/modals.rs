@@ -94,10 +94,18 @@ pub(crate) fn render_commands_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
         let item_width = inner_chunks[4].width as usize;
         let label = item.name;
         let shortcut = item.shortcut;
-        let pad = item_width.saturating_sub(label.len() + shortcut.len() + 3);
+        let label_len = label.chars().count();
+        let shortcut_len = shortcut.chars().count();
+        let pad = item_width.saturating_sub(label_len + shortcut_len + 3);
 
         if is_selected {
-            let full_row = format!(" {:<label_w$}{:>shortcut_w$} ", label, shortcut, label_w = item_width.saturating_sub(shortcut.len() + 3), shortcut_w = shortcut.len());
+            let full_row = format!(
+                " {:<label_w$}{:>shortcut_w$} ",
+                label,
+                shortcut,
+                label_w = item_width.saturating_sub(shortcut_len + 3),
+                shortcut_w = shortcut_len
+            );
             list_items.push(ListItem::new(Line::from(Span::styled(
                 full_row,
                 Style::default().bg(HIGHLIGHT_PEACH).fg(Color::Black).add_modifier(Modifier::BOLD),
@@ -673,13 +681,14 @@ pub(crate) fn render_connect_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
     f.render_widget(Paragraph::new(subtitle), inner_chunks[1]);
 
     // Input Box (Card style)
-    let masked_len = app.connect_api_key_input.len();
+    let masked_len = app.connect_api_key_input.chars().count();
     let display_key = if masked_len == 0 {
         "Paste or type API Key (sk-...)...".to_string()
     } else if masked_len <= 8 {
         "*".repeat(masked_len)
     } else {
-        format!("{}...{}", &app.connect_api_key_input[..4], "*".repeat(masked_len.saturating_sub(4)))
+        let head: String = app.connect_api_key_input.chars().take(4).collect();
+        format!("{}...{}", head, "*".repeat(masked_len.saturating_sub(4)))
     };
 
     let input_para = Paragraph::new(Line::from(vec![

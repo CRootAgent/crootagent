@@ -400,12 +400,13 @@ fn render_table(table_lines: &[&str], mode_color: Color, max_width: usize) -> Ve
         if is_table_separator(trimmed) {
             continue;
         }
-        let cells: Vec<String> = trimmed
-            .split('|')
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty())
-            .collect();
-        if !cells.is_empty() {
+        let core = trimmed
+            .strip_prefix('|')
+            .unwrap_or(trimmed)
+            .strip_suffix('|')
+            .unwrap_or_else(|| trimmed.strip_prefix('|').unwrap_or(trimmed));
+        let cells: Vec<String> = core.split('|').map(|c| c.trim().to_string()).collect();
+        if !cells.is_empty() && cells.iter().any(|c| !c.is_empty()) {
             parsed_rows.push(cells);
         }
     }

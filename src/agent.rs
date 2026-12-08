@@ -105,6 +105,12 @@ impl Agent {
         self.checkpoints.lock().map(|g| g.len()).unwrap_or(0)
     }
 
+    pub fn clear_checkpoints(&self) {
+        if let Ok(mut guard) = self.checkpoints.lock() {
+            guard.clear();
+        }
+    }
+
     pub fn capture_checkpoint(&self, path: &Path, label: &str) {
         let existed = path.exists();
         let previous_bytes = if existed && path.is_file() {

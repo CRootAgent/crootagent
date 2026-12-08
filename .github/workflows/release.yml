@@ -133,30 +133,37 @@ jobs:
           fi
           echo "tag_name=$TAG_NAME" >> $GITHUB_OUTPUT
 
+      - name: Build Release Notes from CHANGELOG
+        run: |
+          TAG="${{ steps.tagger.outputs.tag_name }}"
+          BASE_TAG=$(echo "$TAG" | sed -E 's/^(v[0-9]+\.[0-9]+).*/\1/')
+          NOTES=$(awk -v tag="$BASE_TAG" '
+            $0 ~ "^## " tag "($| )" { in_sec=1; next }
+            /^## / && in_sec { exit }
+            in_sec { print }
+          ' CHANGELOG.md 2>/dev/null || true)
+          if [ -z "$NOTES" ]; then
+            NOTES="- Pembaruan rilis ${TAG}."
+          fi
+          {
+            printf '## Lontar CLI Release %s\n\n' "$TAG"
+            printf 'Agen AI terminal berbasis Rust dengan grounding dokumen lokal SQLite, routing multi-provider, dan sinkronisasi kunci lintas perangkat.\n\n'
+            printf '### Patch Notes (%s)\n\n%s\n\n' "$BASE_TAG" "$NOTES"
+            printf '### Multi-OS Binaries\n'
+            printf -- '- **Linux (x86_64):** `lontar-linux-x86_64.tar.gz`\n'
+            printf -- '- **macOS Apple Silicon (arm64):** `lontar-macos-arm64.tar.gz`\n'
+            printf -- '- **macOS Intel (x86_64):** `lontar-macos-x86_64.tar.gz`\n'
+            printf -- '- **Windows (x86_64):** `lontar-windows-x86_64.zip`\n\n'
+            printf '### Pemasangan Cepat\n```bash\n# macOS / Linux\ncurl -fsSL https://raw.githubusercontent.com/CRootAgent/crootagent/main/install.sh | bash\n\n# Windows PowerShell\nirm https://raw.githubusercontent.com/CRootAgent/crootagent/main/install.ps1 | iex\n```\n'
+          } > release-notes.md
+          cat release-notes.md
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tagger.outputs.tag_name }}
           name: "Lontar CLI Release ${{ steps.tagger.outputs.tag_name }}"
-          body: |
-            ## 🌴 LONTAR CLI Release ${{ steps.tagger.outputs.tag_name }}
-            
-            Ultra-lightweight CLI AI Agent with NotebookLM document integration, universal free LLM routing, and OpenCode-inspired terminal UX.
-            
-            ### 📦 Multi-OS Binaries
-            - **Linux (x86_64):** `lontar-linux-x86_64.tar.gz`
-            - **macOS Apple Silicon (arm64):** `lontar-macos-arm64.tar.gz`
-            - **macOS Intel (x86_64):** `lontar-macos-x86_64.tar.gz`
-            - **Windows (x86_64):** `lontar-windows-x86_64.zip`
-            
-            ### ⚡ 1-Line Quick Install
-            ```bash
-            # macOS / Linux
-            curl -fsSL https://raw.githubusercontent.com/CRootAgent/crootagent/main/install.sh | bash
-            
-            # Windows PowerShell
-            irm https://raw.githubusercontent.com/CRootAgent/crootagent/main/install.ps1 | iex
-            ```
+          body_path: release-notes.md
           files: release-assets/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

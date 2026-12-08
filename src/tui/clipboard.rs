@@ -85,13 +85,12 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
     // Also send OSC 52 clipboard escape as universal terminal fallback
     let b64 = base64_encode(text.as_bytes());
     let mut stdout = io::stdout();
-    let _ = write!(stdout, "\x1b]52;c;{}\x07", b64);
-    let _ = stdout.flush();
+    let osc_ok = write!(stdout, "\x1b]52;c;{}\x07", b64).is_ok() && stdout.flush().is_ok();
 
-    if copied {
+    if copied || osc_ok {
         Ok(())
     } else {
-        Ok(())
+        anyhow::bail!("Clipboard sistem dan terminal OSC 52 tidak tersedia")
     }
 }
 

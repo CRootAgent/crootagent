@@ -61,7 +61,7 @@ pub(crate) fn render_active_view(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     // 2A. Framed Top Folio Bar (responsive width, never overlaps)
     let lang = app.ui_lang();
     let cwd = TuiApp::cwd_name();
-    let branch = TuiApp::git_branch().unwrap_or_else(|| "main".to_string());
+    let branch = TuiApp::git_branch();
     let perm = app.agent.effective_permission();
 
     let header_block = Block::default()
@@ -109,7 +109,11 @@ pub(crate) fn render_active_view(f: &mut Frame, app: &mut TuiApp, area: Rect) {
     let sep = "· ";
     let fixed_left_w = brand.chars().count() + sep.chars().count() + mode_tag.chars().count() + perm_tag.chars().count() + 1;
     let avail_loc = (header_chunks[0].width as usize).saturating_sub(fixed_left_w).max(6);
-    let loc_txt = truncate_text(&format!("~/{} ({})", cwd, branch), avail_loc);
+    let raw_loc = match branch {
+        Some(ref b) => format!("~/{} ({})", cwd, b),
+        None => format!("~/{}", cwd),
+    };
+    let loc_txt = truncate_text(&raw_loc, avail_loc);
 
     let header_line = Line::from(vec![
         Span::styled(brand, Style::default().fg(HIGHLIGHT_PEACH).add_modifier(Modifier::BOLD)),

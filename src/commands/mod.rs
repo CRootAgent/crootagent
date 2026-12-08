@@ -109,7 +109,11 @@ fn create_and_register_session(provider: String, model: String) -> Result<Sessio
 
 pub fn mask_key(key: &Option<String>) -> String {
     match key {
-        Some(k) if k.len() > 8 => format!("{}...{}", &k[..4], &k[k.len() - 4..]),
+        Some(k) if k.chars().count() > 8 => {
+            let head: String = k.chars().take(4).collect();
+            let tail: String = k.chars().rev().take(4).collect::<String>().chars().rev().collect();
+            format!("{}...{}", head, tail)
+        }
         Some(_) => "********".to_string(),
         None => "(belum diset)".dimmed().to_string(),
     }

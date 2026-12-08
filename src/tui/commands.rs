@@ -30,6 +30,8 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem { group: "NotebookLM", name: "Generate PRD", shortcut: "/prd", action: "prd" },
     PaletteItem { group: "NotebookLM", name: "Generate Tasklist", shortcut: "/tasklist", action: "tasklist" },
     PaletteItem { group: "System", name: "Language & Settings (Bahasa / UI)", shortcut: "/language", action: "language_ui" },
+    PaletteItem { group: "System", name: "Retry / regenerate last response", shortcut: "/retry", action: "retry_last" },
+    PaletteItem { group: "System", name: "Edit last user prompt", shortcut: "/edit", action: "edit_last" },
     PaletteItem { group: "System", name: "Undo last AI file edit", shortcut: "/undo", action: "undo_file" },
     PaletteItem { group: "System", name: "Git diff status", shortcut: "/diff", action: "diff" },
     PaletteItem { group: "System", name: "Clear conversation", shortcut: "ctrl+l", action: "clear" },
@@ -63,6 +65,21 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         name: "/skills",
         description: "Buka panel interaktif kelola Skill (toggle Auto/Manual & hapus)",
         example: "/skills",
+    },
+    SlashCommandDef {
+        name: "/retry",
+        description: "Ulangi prompt terakhir atau buat ulang jawaban AI terakhir",
+        example: "/retry",
+    },
+    SlashCommandDef {
+        name: "/regenerate",
+        description: "Buat ulang jawaban AI terakhir pada sesi aktif",
+        example: "/regenerate",
+    },
+    SlashCommandDef {
+        name: "/edit",
+        description: "Muat kembali prompt user terakhir ke kotak input untuk diedit",
+        example: "/edit",
     },
     SlashCommandDef {
         name: "/attach",

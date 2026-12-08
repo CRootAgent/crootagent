@@ -196,6 +196,13 @@ pub struct TuiApp {
     pub api_error: Option<String>,
     pub start_time: Instant,
 
+    // Input History, Per-Session Drafts & Retry State
+    pub prompt_history: Vec<String>,
+    pub history_index: Option<usize>,
+    pub history_draft: String,
+    pub session_drafts: std::collections::HashMap<String, String>,
+    pub last_submitted_prompt: Option<(String, Vec<MediaAttachment>)>,
+
     // Media Attachments & Inspector
     pub pending_media: Vec<MediaAttachment>,
     pub queued_media: std::collections::VecDeque<Vec<MediaAttachment>>,
@@ -320,14 +327,7 @@ impl TuiApp {
             }
         }
 
-        let tasklist = vec![
-            (true, "Inisialisasi Arsitektur Lontar CLI Rust".to_string()),
-            (true, "Setup SQLite CRUD Database (Sessions, Docs, Logs)".to_string()),
-            (true, "Konfigurasi Multi-Provider LLM Router & Auto-Switch".to_string()),
-            (true, "Implementasi Grounding Dokumen NotebookLM & Web Examine".to_string()),
-            (true, "Antarmuka Naskah Folio, Permissions & Prompt Queue".to_string()),
-            (false, "Eksplorasi Tugas & Coding Baru Pengguna".to_string()),
-        ];
+        let tasklist: Vec<(bool, String)> = Vec::new();
 
         let has_key = agent.config.has_configured_provider(&provider_name);
         let api_error = if has_key {
@@ -413,6 +413,11 @@ impl TuiApp {
             clipboard_notice: None,
             api_error,
             start_time: Instant::now(),
+            prompt_history: Vec::new(),
+            history_index: None,
+            history_draft: String::new(),
+            session_drafts: std::collections::HashMap::new(),
+            last_submitted_prompt: None,
             pending_media: Vec::new(),
             queued_media: std::collections::VecDeque::new(),
             session_media,
@@ -855,6 +860,11 @@ impl TuiApp {
     }
 
     pub fn start_new_session(&mut self) -> Result<()> {
+        if !self.input.is_empty() {
+            self.session_drafts.insert(self.session.id.clone(), self.input.clone());
+        } else {
+            self.session_drafts.remove(&self.session.id);
+        }
         let new_sess = SessionStore::create(None, self.active_provider.clone(), self.active_model.clone())?;
         if let Ok(db) = Database::open_default() {
             let _ = db.insert_session(&DbSession {
@@ -871,6 +881,9 @@ impl TuiApp {
         self.messages.clear();
         self.input.clear();
         self.cursor_position = 0;
+        self.history_index = None;
+        self.history_draft.clear();
+        self.last_submitted_prompt = None;
         self.slash_selected_index = 0;
         self.scroll_to_bottom();
         self.api_error = None;
@@ -882,8 +895,7 @@ impl TuiApp {
         self.show_permissions_modal = false;
         self.show_usage_modal = false;
         self.pending_ctrl_x = false;
-        self.is_loading = false;
-        self.loading_started_at = None;
+        self.reset_active_generation_state();
         self.clear_prompt_queue();
         self.pending_media.clear();
         self.grounded_docs.clear();
@@ -892,15 +904,18 @@ impl TuiApp {
         self.media_preview_lines.clear();
         self.media_preview_path = None;
         self.media_preview_meta = None;
-        self.interrupt_armed = false;
-        self.armed_time = None;
-        self.pending_confirm = None;
         self.session_usage = TokenUsage::default();
+        self.agent.clear_checkpoints();
         self.refresh_sessions();
         Ok(())
     }
 
     pub fn load_selected_session(&mut self, session_id: &str) -> Result<()> {
+        if !self.input.is_empty() {
+            self.session_drafts.insert(self.session.id.clone(), self.input.clone());
+        } else {
+            self.session_drafts.remove(&self.session.id);
+        }
         let loaded = SessionStore::load(session_id)?;
         self.session = loaded.clone();
         self.messages.clear();
@@ -941,25 +956,27 @@ impl TuiApp {
         self.active_model = loaded.model.clone();
         self.agent.update_provider(&loaded.provider, Some(&loaded.model));
         self.refresh_docs();
-        self.input.clear();
-        self.cursor_position = 0;
+        let restored_draft = self.session_drafts.get(&loaded.id).cloned().unwrap_or_default();
+        self.cursor_position = restored_draft.chars().count();
+        self.input = restored_draft;
+        self.history_index = None;
+        self.history_draft.clear();
+        self.last_submitted_prompt = None;
         self.scroll_to_bottom();
         self.api_error = None;
         self.show_sessions_modal = false;
         self.show_connect_modal = false;
         self.show_permissions_modal = false;
         self.show_usage_modal = false;
-        self.is_loading = false;
-        self.loading_started_at = None;
+        self.reset_active_generation_state();
         self.clear_prompt_queue();
         self.pending_media.clear();
         self.show_media_modal = false;
         self.media_preview_lines.clear();
         self.media_preview_path = None;
         self.media_preview_meta = None;
-        self.interrupt_armed = false;
-        self.armed_time = None;
-        self.pending_confirm = None;
+        self.session_usage = TokenUsage::default();
+        self.agent.clear_checkpoints();
         Ok(())
     }
 
@@ -1570,17 +1587,210 @@ impl TuiApp {
         true
     }
 
+    pub fn reset_active_generation_state(&mut self) {
+        self.is_loading = false;
+        self.loading_started_at = None;
+        self.progress_status = None;
+        self.progress_history.clear();
+        self.streaming_text.clear();
+        self.streaming_reasoning.clear();
+        self.interrupt_armed = false;
+        self.armed_time = None;
+        self.pending_confirm = None;
+    }
+
+    pub fn clear_conversation_history(&mut self) {
+        self.messages.clear();
+        self.session.messages.retain(|m| m.role == "system");
+        let _ = SessionStore::save(&self.session);
+        self.agent.clear_checkpoints();
+        self.last_submitted_prompt = None;
+        self.clear_selection();
+        self.scroll_to_bottom();
+    }
+
+    pub fn input_char_len(&self) -> usize {
+        self.input.chars().count()
+    }
+
+    pub fn cursor_byte_idx(&self) -> usize {
+        char_to_byte_idx(&self.input, self.cursor_position)
+    }
+
     pub fn insert_text_at_cursor(&mut self, text: &str) {
-        let byte_idx = self
-            .input
-            .char_indices()
-            .nth(self.cursor_position)
-            .map(|(idx, _)| idx)
-            .unwrap_or(self.input.len());
+        let byte_idx = self.cursor_byte_idx();
         self.input.insert_str(byte_idx, text);
         self.cursor_position += text.chars().count();
+        self.history_index = None;
         self.slash_selected_index = 0;
         self.at_selected_index = 0;
+    }
+
+    pub fn delete_char_before_cursor(&mut self) {
+        if self.cursor_position == 0 {
+            return;
+        }
+        let end_b = self.cursor_byte_idx();
+        let start_b = char_to_byte_idx(&self.input, self.cursor_position - 1);
+        self.input.replace_range(start_b..end_b, "");
+        self.cursor_position -= 1;
+        self.history_index = None;
+        self.slash_selected_index = 0;
+        self.at_selected_index = 0;
+    }
+
+    pub fn delete_char_at_cursor(&mut self) {
+        let char_len = self.input_char_len();
+        if self.cursor_position >= char_len {
+            return;
+        }
+        let start_b = self.cursor_byte_idx();
+        let end_b = char_to_byte_idx(&self.input, self.cursor_position + 1);
+        self.input.replace_range(start_b..end_b, "");
+        self.history_index = None;
+        self.slash_selected_index = 0;
+        self.at_selected_index = 0;
+    }
+
+    pub fn delete_word_before_cursor(&mut self) {
+        let target_char = prev_word_boundary(&self.input, self.cursor_position);
+        if target_char == self.cursor_position {
+            return;
+        }
+        let start_b = char_to_byte_idx(&self.input, target_char);
+        let end_b = self.cursor_byte_idx();
+        self.input.replace_range(start_b..end_b, "");
+        self.cursor_position = target_char;
+        self.history_index = None;
+        self.slash_selected_index = 0;
+        self.at_selected_index = 0;
+    }
+
+    pub fn move_cursor_word_left(&mut self) {
+        self.cursor_position = prev_word_boundary(&self.input, self.cursor_position);
+    }
+
+    pub fn move_cursor_word_right(&mut self) {
+        self.cursor_position = next_word_boundary(&self.input, self.cursor_position);
+    }
+
+    pub fn record_prompt_history(&mut self, prompt: &str) {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.prompt_history.last().map(|s| s.as_str()) != Some(trimmed) {
+            self.prompt_history.push(trimmed.to_string());
+            if self.prompt_history.len() > 100 {
+                self.prompt_history.remove(0);
+            }
+        }
+        self.history_index = None;
+        self.history_draft.clear();
+    }
+
+    pub fn history_prev(&mut self) -> bool {
+        if self.prompt_history.is_empty() {
+            return false;
+        }
+        let next_idx = match self.history_index {
+            None => {
+                self.history_draft = self.input.clone();
+                self.prompt_history.len() - 1
+            }
+            Some(0) => 0,
+            Some(idx) => idx - 1,
+        };
+        self.history_index = Some(next_idx);
+        self.input = self.prompt_history[next_idx].clone();
+        self.cursor_position = self.input_char_len();
+        self.slash_selected_index = 0;
+        self.at_selected_index = 0;
+        true
+    }
+
+    pub fn history_next(&mut self) -> bool {
+        let Some(curr) = self.history_index else {
+            return false;
+        };
+        if curr + 1 < self.prompt_history.len() {
+            let next_idx = curr + 1;
+            self.history_index = Some(next_idx);
+            self.input = self.prompt_history[next_idx].clone();
+        } else {
+            self.history_index = None;
+            self.input = std::mem::take(&mut self.history_draft);
+        }
+        self.cursor_position = self.input_char_len();
+        self.slash_selected_index = 0;
+        self.at_selected_index = 0;
+        true
+    }
+
+    /// Pop the latest user turn (and any trailing assistant/tool/error replies) for `/edit` or `/regenerate`.
+    fn pop_last_turn_prompt(&mut self) -> Option<String> {
+        let last_user_ui_idx = self.messages.iter().rposition(|m| m.sender == "User")?;
+        let prompt_from_ui = self.messages[last_user_ui_idx].text.clone();
+        self.messages.truncate(last_user_ui_idx);
+
+        if let Some(last_user_sess_idx) = self.session.messages.iter().rposition(|m| {
+            m.role == "user"
+                && !m
+                    .content
+                    .as_deref()
+                    .unwrap_or("")
+                    .starts_with("=== GROUNDED CONTEXT")
+        }) {
+            let raw_prompt = self.session.messages[last_user_sess_idx]
+                .content
+                .clone()
+                .unwrap_or(prompt_from_ui);
+            self.session.messages.truncate(last_user_sess_idx);
+            let _ = SessionStore::save(&self.session);
+            return Some(raw_prompt);
+        }
+
+        Some(prompt_from_ui)
+    }
+
+    pub fn prepare_edit_last_user_prompt(&mut self) -> Option<String> {
+        let prompt = self.pop_last_turn_prompt()?;
+        self.input = prompt.clone();
+        self.cursor_position = self.input_char_len();
+        self.history_index = None;
+        self.api_error = None;
+        Some(prompt)
+    }
+
+    pub fn prepare_retry_or_regenerate(&mut self) -> Option<(String, Vec<MediaAttachment>)> {
+        let last_was_error = self.messages.last().map(|m| m.sender == "Error").unwrap_or(false);
+        if last_was_error {
+            if let Some((prompt, media)) = self.last_submitted_prompt.clone() {
+                while self.messages.last().map(|m| m.sender == "Error").unwrap_or(false) {
+                    self.messages.pop();
+                }
+                if self.messages.last().map(|m| m.sender == "User").unwrap_or(false) {
+                    self.messages.pop();
+                }
+                if let Some(last_user_sess_idx) = self.session.messages.iter().rposition(|m| m.role == "user") {
+                    if last_user_sess_idx + 1 == self.session.messages.len() {
+                        self.session.messages.truncate(last_user_sess_idx);
+                        let _ = SessionStore::save(&self.session);
+                    }
+                }
+                self.api_error = None;
+                return Some((prompt, media));
+            }
+        }
+        let prompt = self.pop_last_turn_prompt()?;
+        self.api_error = None;
+        let media = self
+            .last_submitted_prompt
+            .as_ref()
+            .filter(|(p, _)| p == &prompt)
+            .map(|(_, m)| m.clone())
+            .unwrap_or_default();
+        Some((prompt, media))
     }
 
     /// Handle pasted or dragged text from Finder/Explorer/Clipboard.
@@ -1734,9 +1944,52 @@ pub fn parse_dropped_file_paths(raw: &str) -> Vec<std::path::PathBuf> {
     resolved
 }
 
+pub fn char_to_byte_idx(s: &str, char_pos: usize) -> usize {
+    s.char_indices()
+        .nth(char_pos)
+        .map(|(idx, _)| idx)
+        .unwrap_or(s.len())
+}
+
+pub fn prev_word_boundary(s: &str, cursor_chars: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = cursor_chars.min(chars.len());
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    while i > 0 && !chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    i
+}
+
+pub fn next_word_boundary(s: &str, cursor_chars: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    let mut i = cursor_chars.min(len);
+    while i < len && !chars[i].is_whitespace() {
+        i += 1;
+    }
+    while i < len && chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_dropped_file_paths;
+    use super::{char_to_byte_idx, next_word_boundary, parse_dropped_file_paths, prev_word_boundary};
+
+    #[test]
+    fn utf8_char_boundaries_handle_emoji_and_multibyte_text() {
+        let sample = "Halo 🚀 dunia 日本語";
+        let char_len = sample.chars().count();
+        assert_eq!(char_to_byte_idx(sample, char_len), sample.len());
+        assert_eq!(prev_word_boundary(sample, char_len), 13);
+        assert_eq!(prev_word_boundary(sample, 13), 7);
+        assert_eq!(next_word_boundary(sample, 0), 5);
+        assert_eq!(next_word_boundary(sample, 5), 7);
+    }
 
     #[test]
     fn parse_dropped_file_paths_handles_spaces_quotes_and_file_urls() {
