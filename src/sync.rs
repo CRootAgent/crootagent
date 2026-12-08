@@ -220,6 +220,32 @@ pub fn export_bundle_from_config(config: &Config, pin: &str, source: &str) -> Re
     export_bundle_with_nonce(&payload, pin, &salt, &iv)
 }
 
+/// Export a compact `lontar1.` bundle containing only configured credentials & custom endpoints
+/// (omitting cached `/models` lists) so terminal QR codes stay low-density and reliably scannable.
+pub fn export_compact_qr_bundle(config: &Config, pin: &str, source: &str) -> Result<String> {
+    let mut payload = payload_from_config(config, source);
+    payload.providers.retain(|_, entry| {
+        entry.api_key.is_some() || entry.base_url.is_some()
+    });
+    payload.synced_models.clear();
+    payload.recent_models.clear();
+    payload.hidden_models.clear();
+    let mut salt = [0u8; 16];
+    let mut iv = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut iv);
+    export_bundle_with_nonce(&payload, pin, &salt, &iv)
+}
+
+pub fn export_compact_qr_bundle_from_persisted_path(
+    cfg_path: &std::path::Path,
+    pin: &str,
+    source: &str,
+) -> Result<String> {
+    let cfg = Config::load_persisted_from(cfg_path)?;
+    export_compact_qr_bundle(&cfg, pin, source)
+}
+
 pub fn decode_bundle_to_payload(bundle: &str, pin: &str) -> Result<SyncPayloadV1> {
     validate_pin(pin)?;
     if bundle.len() > MAX_BUNDLE_INPUT_BYTES {
@@ -595,9 +621,9 @@ pub fn render_qr_unicode(data: &str) -> Result<String> {
     };
 
     let mut out = String::new();
-    let mut y: isize = -1;
-    while y <= width as isize {
-        for x in -1..=(width as isize) {
+    let mut y: isize = -2;
+    while y <= width as isize + 1 {
+        for x in -2..=(width as isize + 1) {
             let top = is_dark(x, y);
             let bot = is_dark(x, y + 1);
             let ch = match (top, bot) {
@@ -624,5 +650,25 @@ mod qr_tests {
         assert!(qr.contains('█'));
         assert!(qr.lines().count() >= 10);
         assert!(render_qr_unicode("   ").is_err());
+    }
+
+    #[test]
+    fn compact_qr_bundle_strips_synced_models_and_roundtrips() {
+        let mut cfg = Config::default();
+        cfg.groq_api_key = Some("gsk_test_123456".to_string());
+        cfg.synced_models.insert(
+            "openrouter".to_string(),
+            (0..150).map(|i| format!("vendor/model-long-name-{}", i)).collect(),
+        );
+        let full = export_bundle_from_config(&cfg, "2468", "cli").unwrap();
+        let compact = export_compact_qr_bundle(&cfg, "2468", "cli").unwrap();
+        assert!(compact.len() < full.len());
+        let decoded = decode_bundle_to_payload(&compact, "2468").unwrap();
+        assert_eq!(
+            decoded.providers.get("groq").and_then(|p| p.api_key.as_deref()),
+            Some("gsk_test_123456")
+        );
+        assert!(decoded.synced_models.is_empty());
+        assert!(render_qr_unicode(&compact).is_ok());
     }
 }

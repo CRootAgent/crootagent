@@ -858,6 +858,18 @@ pub fn render_assistant_markdown_rich(
         }
 
         if in_code_block {
+            if code_lang.eq_ignore_ascii_case("qr") {
+                lines_out.push(vec![
+                    RichSpan { text: "   ".to_string(), style: Style::default(), action: None },
+                    RichSpan {
+                        text: line.to_string(),
+                        style: Style::default().fg(Color::White).bg(Color::Black),
+                        action: None,
+                    },
+                ]);
+                i += 1;
+                continue;
+            }
             let mut row = vec![
                 RichSpan { text: "   ".to_string(), style: Style::default(), action: None },
                 RichSpan { text: "│ ".to_string(), style: Style::default().fg(BORDER_SUBTLE), action: None },

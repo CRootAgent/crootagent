@@ -16,7 +16,7 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem { group: "Suggested", name: "Switch mode (Build/Plan/Study)", shortcut: "tab", action: "mode" },
     PaletteItem { group: "AI Providers", name: "Tutorial: Cara dapat API Key Gratis", shortcut: "/guide", action: "guide" },
     PaletteItem { group: "AI Providers", name: "Tambah Custom Provider API", shortcut: "/custom", action: "custom_provider" },
-    PaletteItem { group: "AI Providers", name: "Ekspor Paket Kunci Lontar (Web/Android)", shortcut: "/export-keys", action: "export_keys_hint" },
+    PaletteItem { group: "AI Providers", name: "Ekspor Paket Kunci & QR Code (Web/Android)", shortcut: "/qr", action: "export_keys_hint" },
     PaletteItem { group: "AI Providers", name: "Auto-detect Model dari API", shortcut: "/models fetch", action: "fetch_models" },
     PaletteItem { group: "Skills & Web", name: "Kelola Skills (Auto/Manual & Install)", shortcut: "/skills", action: "skills_list" },
     PaletteItem { group: "Skills & Web", name: "MCP Servers status & tools", shortcut: "/mcp", action: "mcp_sync" },
@@ -245,8 +245,13 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         example: "/mcp",
     },
     SlashCommandDef {
+        name: "/qr",
+        description: "Tampilkan QR Code & paket lontar1. ber-PIN untuk dipindai Lontar Android",
+        example: "/qr <pin_min_4>",
+    },
+    SlashCommandDef {
         name: "/export-keys",
-        description: "Ekspor API key & custom URL ke paket lontar1. / file .lontar ber-PIN",
+        description: "Ekspor API key & custom URL ke paket lontar1., QR code, atau file .lontar ber-PIN",
         example: "/export-keys <pin> [keys.lontar]",
     },
     SlashCommandDef {

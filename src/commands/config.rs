@@ -7,8 +7,8 @@ use std::io::{self, IsTerminal, Write};
 use lontar::cli::ConfigCommands;
 use lontar::config::Config;
 use lontar::sync::{
-    export_bundle_from_persisted_path, import_bundle_source_to_path, render_qr_unicode,
-    validate_pin,
+    export_bundle_from_persisted_path, export_compact_qr_bundle_from_persisted_path,
+    import_bundle_source_to_path, render_qr_unicode, validate_pin,
 };
 
 use super::mask_key;
@@ -163,9 +163,27 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
                 println!("{} Teks paket `lontar1.` disalin ke clipboard.", "✔".green().bold());
             }
             if qr {
-                match render_qr_unicode(&bundle) {
+                let (qr_payload, is_compact) = if bundle.len() > 750 {
+                    match export_compact_qr_bundle_from_persisted_path(
+                        &Config::config_path(),
+                        &resolved_pin,
+                        "cli",
+                    ) {
+                        Ok(c) => (c, true),
+                        Err(_) => (bundle.clone(), false),
+                    }
+                } else {
+                    (bundle.clone(), false)
+                };
+                match render_qr_unicode(&qr_payload) {
                     Ok(ascii_qr) => {
-                        println!("\n{}", "Pindai QR ini dari Lontar Android (Impor lontar1. -> Scan QR):".bold().cyan());
+                        let note = if is_compact { " (mode ringkas kunci API)" } else { "" };
+                        println!(
+                            "\n{}",
+                            format!("Pindai QR ini dari Lontar Android (Impor lontar1. -> Pindai QR){}:", note)
+                                .bold()
+                                .cyan()
+                        );
                         println!("{}", ascii_qr);
                     }
                     Err(e) => {

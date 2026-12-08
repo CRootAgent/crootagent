@@ -21,7 +21,7 @@ use crate::i18n::UiLang;
 use crate::media::{MediaEngine, MediaKind};
 use crate::session::{Session, SessionStore};
 use crate::skills;
-use crate::sync::render_qr_unicode;
+use crate::sync::{export_compact_qr_bundle, render_qr_unicode};
 
 use super::clipboard::{copy_to_clipboard, open_url_in_browser, read_clipboard_image_to_temp, truncate_text};
 use super::guide::{format_api_error, get_provider_guide};
@@ -1030,7 +1030,7 @@ pub async fn run_tui_with_media(
                                     "export_keys_hint" => {
                                         app.messages.push(ChatMessageItem {
                                             sender: "System".to_string(),
-                                            text: "Sinkronisasi API tanpa login antar CLI, Web Lontar, & Android:\n• Ekspor paket terenkripsi: `/export-keys <pin_min_4> [keys.lontar]`\n• Impor paket dari perangkat lain: `/import-keys <teks_atau_file> <pin> [--replace]`\nAtau lewat terminal: `lontar config export --copy` / `lontar config import keys.lontar`".to_string(),
+                                            text: "Sinkronisasi API & QR Code tanpa login antar CLI, Web Lontar, & Android:\n• Tampilkan QR Code & paket terenkripsi: `/qr <pin_min_4>` atau `/export-keys <pin_min_4> [keys.lontar]`\n• Impor paket dari perangkat lain: `/import-keys <teks_atau_file> <pin> [--replace]`\nAtau lewat terminal: `lontar config export --qr` / `lontar config import keys.lontar`".to_string(),
                                             mode_name: app.mode.name().to_string(),
                                             mode_color: app.mode.color(),
                                             model_info: format!("{} {}", app.active_model, app.active_provider),
@@ -1038,7 +1038,7 @@ pub async fn run_tui_with_media(
                                             tokens: None,
                                         });
                                         app.scroll_to_bottom();
-                                        app.input = "/export-keys ".to_string();
+                                        app.input = "/qr ".to_string();
                                         app.cursor_position = app.input.len();
                                     }
                                     "fetch_models" => {
@@ -2330,13 +2330,21 @@ pub async fn run_tui_with_media(
                                     });
                                 }
                                 app.scroll_to_bottom();
-                            } else if trimmed == "/export-keys" || trimmed.starts_with("/export-keys ") {
-                                let rest = trimmed.trim_start_matches("/export-keys").trim();
+                            } else if trimmed == "/export-keys"
+                                || trimmed.starts_with("/export-keys ")
+                                || trimmed == "/qr"
+                                || trimmed.starts_with("/qr ")
+                            {
+                                let rest = if trimmed.starts_with("/qr") {
+                                    trimmed.trim_start_matches("/qr").trim()
+                                } else {
+                                    trimmed.trim_start_matches("/export-keys").trim()
+                                };
                                 let parts: Vec<&str> = rest.split_whitespace().collect();
                                 let (sender, text) = if parts.is_empty() {
                                     (
                                         "System".to_string(),
-                                        "Format: `/export-keys <pin_min_4> [path_file.lontar]`\nContoh: `/export-keys 2468 keys.lontar`\nPaket `lontar1.` akan disalin ke clipboard (dan disimpan ke berkas jika path diisi).".to_string(),
+                                        "Format: `/qr <pin_min_4>` atau `/export-keys <pin_min_4> [path_file.lontar]`\nContoh: `/qr 2468`\nQR Code & paket `lontar1.` akan tampil langsung di TUI dan disalin ke clipboard.".to_string(),
                                     )
                                 } else {
                                     let pin = parts[0];
@@ -2347,14 +2355,25 @@ pub async fn run_tui_with_media(
                                             let file_note = out_path
                                                 .map(|p| format!("\n• Tersimpan di file: `{}`", p.display()))
                                                 .unwrap_or_default();
-                                            let qr_block = match render_qr_unicode(&bundle) {
-                                                Ok(qr) => format!("\n\n**QR Code (pindai dari Lontar Android):**\n```\n{}\n```", qr),
+                                            let (qr_source, compact_note) = if bundle.len() > 750 {
+                                                match export_compact_qr_bundle(&app.agent.config, pin, "tui") {
+                                                    Ok(compact) => (compact, " (mode ringkas khusus kunci API agar mudah dipindai)"),
+                                                    Err(_) => (bundle.clone(), ""),
+                                                }
+                                            } else {
+                                                (bundle.clone(), "")
+                                            };
+                                            let qr_block = match render_qr_unicode(&qr_source) {
+                                                Ok(qr) => format!(
+                                                    "\n\n**QR Code{} (pindai dari Lontar Android):**\n```qr\n{}\n```",
+                                                    compact_note, qr
+                                                ),
                                                 Err(_) => "\n• (Paket terlalu panjang untuk QR; gunakan teks `lontar1.` atau berkas `.lontar`.)".to_string(),
                                             };
                                             (
                                                 "System".to_string(),
                                                 format!(
-                                                    "✔ Paket kunci `lontar1.` berhasil dibuat & disalin ke clipboard!{}\n\n`{}`{}\n\n💡 Gunakan string/QR ini + PIN yang sama di Lontar Web atau Lontar Android.",
+                                                    "✔ Paket kunci `lontar1.` berhasil dibuat & disalin ke clipboard!{}\n\n`{}`{}\n\n💡 Pindai QR atau tempel string ini + PIN yang sama di Lontar Web / Android (jika QR terpotong di jendela kecil, jalankan `lontar config export --qr` di terminal penuh).",
                                                     file_note, bundle, qr_block
                                                 ),
                                             )
