@@ -1,0 +1,60 @@
+name: Code Coverage Audit (LLVM-Cov & Tarpaulin)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - '.github/workflows/coverage.yml'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  coverage:
+    name: Measure Rust Test & Code Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain with llvm-tools
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov & cargo-tarpaulin
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov,cargo-tarpaulin
+
+      - name: Generate LLVM Code Coverage Summary & LCOV
+        run: |
+          mkdir -p coverage-out
+          cargo llvm-cov --all-targets --lcov --output-path coverage-out/lcov.info
+          cargo llvm-cov report --summary-only > coverage-out/llvm-cov-summary.txt
+          cat coverage-out/llvm-cov-summary.txt
+
+      - name: Generate cargo-tarpaulin Coverage Report
+        run: |
+          cargo tarpaulin --out Xml --out Html --output-dir coverage-out/tarpaulin | tee coverage-out/tarpaulin-summary.txt
+
+      - name: Publish Step Summary
+        run: |
+          {
+            echo "## Lontar CLI Code Coverage Report"
+            echo '```text'
+            cat coverage-out/llvm-cov-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Coverage Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lontar-code-coverage-report
+          path: coverage-out/
