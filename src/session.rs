@@ -141,12 +141,12 @@ impl SessionStore {
         Ok(())
     }
 
-    pub fn create(name: Option<String>, provider: String, model: String) -> Result<Session> {
-        Self::init()?;
+    /// Build a new in-memory draft session without writing to disk.
+    /// Persisted lazily on the first user prompt or explicit save.
+    pub fn new_draft(name: Option<String>, provider: String, model: String) -> Session {
         let id = Uuid::new_v4().to_string();
-        // Leave unnamed new sessions empty so the UI displays a clean placeholder until the first user prompt
         let display_name = name.map(|n| n.trim().to_string()).unwrap_or_default();
-        let session = Session {
+        Session {
             id,
             name: display_name,
             provider,
@@ -155,7 +155,16 @@ impl SessionStore {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             messages: Vec::new(),
-        };
+        }
+    }
+
+    pub fn exists(id: &str) -> bool {
+        Self::sessions_dir().join(format!("{}.json", id)).exists()
+    }
+
+    pub fn create(name: Option<String>, provider: String, model: String) -> Result<Session> {
+        Self::init()?;
+        let session = Self::new_draft(name, provider, model);
         Self::save(&session)?;
         Ok(session)
     }
@@ -269,11 +278,18 @@ impl SessionStore {
 
     pub fn save(session: &Session) -> Result<()> {
         Self::init()?;
-        let path = Self::sessions_dir().join(format!("{}.json", session.id));
-        let json = serde_json::to_string_pretty(session)
+        let mut snapshot = session.clone();
+        snapshot.updated_at = Utc::now();
+        let path = Self::sessions_dir().join(format!("{}.json", snapshot.id));
+        let json = serde_json::to_vec(&snapshot)
             .with_context(|| "Gagal serialisasi session")?;
-        fs::write(&path, json)
-            .with_context(|| format!("Gagal menulis file session ke {:?}", path))?;
+        let tmp_path = Self::sessions_dir().join(format!(".{}.tmp", snapshot.id));
+        fs::write(&tmp_path, json)
+            .with_context(|| format!("Gagal menulis file sementara session ke {:?}", tmp_path))?;
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| format!("Gagal menyimpan atomik session ke {:?}", path));
+        }
         Ok(())
     }
 
@@ -304,6 +320,19 @@ impl SessionStore {
     }
 
     pub fn list() -> Result<Vec<SessionHeader>> {
+        #[derive(Deserialize)]
+        struct SessionHeaderFast {
+            id: String,
+            name: String,
+            provider: String,
+            model: String,
+            #[serde(default)]
+            pinned: bool,
+            updated_at: DateTime<Utc>,
+            #[serde(default)]
+            messages: Vec<serde::de::IgnoredAny>,
+        }
+
         Self::init()?;
         let dir = Self::sessions_dir();
         let mut headers = Vec::new();
@@ -313,8 +342,16 @@ impl SessionStore {
                 let entry = entry?;
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                    if let Ok(content) = fs::read_to_string(&path) {
-                        if let Ok(session) = serde_json::from_str::<Session>(&content) {
+                    if let Ok(bytes) = fs::read(&path) {
+                        if let Ok(session) = serde_json::from_slice::<SessionHeaderFast>(&bytes) {
+                            // Prune legacy empty unnamed sessions so session history stays clean
+                            if session.messages.is_empty()
+                                && !session.pinned
+                                && Self::is_unnamed_or_code(&session.name)
+                            {
+                                let _ = fs::remove_file(&path);
+                                continue;
+                            }
                             headers.push(SessionHeader {
                                 id: session.id,
                                 name: session.name,

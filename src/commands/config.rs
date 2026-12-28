@@ -98,6 +98,18 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
                     .map(|t| format!("{:.2}", t))
                     .unwrap_or_else(|| "default".to_string())
             );
+            println!(
+                "Reasoning Effort  : {}",
+                config.normalized_reasoning_effort().unwrap_or("off")
+            );
+            println!(
+                "Orchestrator Mode : {}",
+                if config.orchestrator_enabled {
+                    "Aktif (dibatasi 8 iterasi)"
+                } else {
+                    "Nonaktif (hemat kuota)"
+                }
+            );
             if let Some(ref sp) = config.system_prompt {
                 println!("System Prompt     : {}", sp);
             }
@@ -186,7 +198,7 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
                             "kompresi ringkas lontar1z."
                         };
 
-                        if open || too_big_for_term {
+                        if open || is_local_tty {
                             if let Ok(html) = render_qr_html_card(
                                 &bundle,
                                 "Pindai QR ini dari kamera Lontar Android (Pindai QR) lalu masukkan PIN yang sama.",
@@ -223,7 +235,7 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
                                 println!(
                                     "{}",
                                     format!(
-                                        "Info: QR terminal berukuran {}x{} sedangkan jendela Anda {}x{}. Pakai --active untuk QR terminal lebih kecil.",
+                                        "Info: QR terminal berukuran {}x{} sedangkan jendela Anda {}x{}. Kartu QR 260px sudah dibuka di browser.",
                                         qr_cols, qr_rows, term_cols, term_rows
                                     )
                                     .dimmed()
@@ -243,7 +255,7 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
                             if !active {
                                 println!(
                                     "{}",
-                                    "Tip: pakai --active untuk QR lebih kecil, atau --open untuk buka kartu QR 260px di browser."
+                                    "Tip: pakai `lontar qr` lain kali untuk langsung membuka kartu QR 260px berisi semua provider dan menyalin token."
                                         .dimmed()
                                 );
                             }

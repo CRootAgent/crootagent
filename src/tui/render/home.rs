@@ -59,8 +59,8 @@ pub(crate) fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
 
     // 1A. Top Folio Bar (responsive width, never clips mid-char)
     let lang = app.ui_lang();
-    let cwd = TuiApp::cwd_name();
-    let branch = TuiApp::git_branch();
+    let cwd = app.cached_cwd_name();
+    let branch = app.cached_git_branch();
     let perm = app.agent.effective_permission();
     let top_block = Block::default()
         .borders(Borders::ALL)
@@ -219,7 +219,7 @@ pub(crate) fn render_home_view(f: &mut Frame, app: &TuiApp, area: Rect) {
             let q_line = Line::from(vec![
                 Span::styled(format!(" ⏳ Antrean ({}): ", app.prompt_queue.len()), Style::default().fg(ACCENT_ORANGE).add_modifier(Modifier::BOLD)),
                 Span::styled(next_q.display_text.chars().take(55).collect::<String>(), Style::default().fg(TEXT_PRIMARY)),
-                Span::styled("   [ctrl+f paksa · ctrl+k hapus]", Style::default().fg(TEXT_DIM)),
+                Span::styled("   [ctrl+r edit · ctrl+f paksa · ctrl+k hapus]", Style::default().fg(TEXT_DIM)),
             ]);
             f.render_widget(Paragraph::new(q_line), chunks[2]);
         }

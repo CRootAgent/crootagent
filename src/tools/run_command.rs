@@ -36,20 +36,33 @@ fn build_macos_seatbelt_profile(workspace: &Path) -> String {
     )
 }
 
-fn truncate_command_output(raw: &str, max_chars: usize) -> String {
+fn truncate_command_output(raw: &str, max_chars: usize, label: &str) -> String {
     let total = raw.chars().count();
     if total <= max_chars {
         return raw.to_string();
     }
+    let spill_note = {
+        let path = std::env::temp_dir().join(format!(
+            "lontar_cmd_{}_{}.log",
+            label,
+            uuid::Uuid::new_v4().simple()
+        ));
+        if std::fs::write(&path, raw).is_ok() {
+            format!(" | output lengkap disimpan di '{}' (baca dengan read_file)", path.display())
+        } else {
+            String::new()
+        }
+    };
     let head: String = raw.chars().take(max_chars / 2).collect();
     let tail: String = raw
         .chars()
         .skip(total.saturating_sub(max_chars / 2))
         .collect();
     format!(
-        "{}\n... [{} karakter dipotong di tengah] ...\n{}",
+        "{}\n... [{} karakter dipotong di tengah{}] ...\n{}",
         head,
         total - max_chars,
+        spill_note,
         tail
     )
 }
@@ -177,8 +190,8 @@ impl Tool for RunCommandTool {
             }
         };
 
-        let stdout = truncate_command_output(&String::from_utf8_lossy(&result.stdout), 24_000);
-        let stderr = truncate_command_output(&String::from_utf8_lossy(&result.stderr), 12_000);
+        let stdout = truncate_command_output(&String::from_utf8_lossy(&result.stdout), 24_000, "stdout");
+        let stderr = truncate_command_output(&String::from_utf8_lossy(&result.stderr), 12_000, "stderr");
         let status = result.status.code().unwrap_or(-1);
 
         let mut output = String::new();

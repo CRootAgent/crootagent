@@ -1,3 +1,5 @@
+mod context;
+
 use anyhow::Result;
 use colored::*;
 use std::fs;
@@ -170,157 +172,6 @@ impl Agent {
         }
     }
 
-    pub fn estimate_session_tokens(messages: &[ChatMessage]) -> usize {
-        messages
-            .iter()
-            .map(|m| {
-                let c_len = m.content.as_deref().map(|s| s.len()).unwrap_or(0);
-                let t_len = m
-                    .tool_calls
-                    .as_ref()
-                    .map(|calls| {
-                        calls
-                            .iter()
-                            .map(|c| c.name.len() + c.arguments.len())
-                            .sum::<usize>()
-                    })
-                    .unwrap_or(0);
-                (c_len + t_len) / 4 + 12
-            })
-            .sum()
-    }
-
-    fn deterministic_compact_summary(older: &[ChatMessage]) -> String {
-        let mut bullets = Vec::new();
-        for msg in older {
-            match msg.role.as_str() {
-                "user" => {
-                    if let Some(c) = msg.content.as_deref() {
-                        let clean: String = c.split_whitespace().collect::<Vec<_>>().join(" ");
-                        if !clean.is_empty() {
-                            let clip: String = clean.chars().take(160).collect();
-                            bullets.push(format!("- [User] {}", clip));
-                        }
-                    }
-                }
-                "assistant" => {
-                    if let Some(calls) = &msg.tool_calls {
-                        let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
-                        if !names.is_empty() {
-                            bullets.push(format!("- [Tools] {}", names.join(", ")));
-                        }
-                    }
-                    if let Some(c) = msg.content.as_deref() {
-                        let clean: String = c.split_whitespace().collect::<Vec<_>>().join(" ");
-                        if !clean.is_empty() {
-                            let clip: String = clean.chars().take(180).collect();
-                            bullets.push(format!("- [Assistant] {}", clip));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            if bullets.len() >= 18 {
-                break;
-            }
-        }
-        format!(
-            "=== RINGKASAN KONTEKS SESI TERKOMPAK ({} pesan) ===\n{}",
-            older.len(),
-            bullets.join("\n")
-        )
-    }
-
-    pub async fn compact_session(
-        &self,
-        session: &mut Session,
-        keep_recent: usize,
-    ) -> Result<CompactOutcome> {
-        let before_tokens = Self::estimate_session_tokens(&session.messages);
-        let has_system = session
-            .messages
-            .first()
-            .map(|m| m.role == "system")
-            .unwrap_or(false);
-        let body_start = if has_system { 1 } else { 0 };
-        let body_len = session.messages.len().saturating_sub(body_start);
-
-        if body_len <= keep_recent.max(2) {
-            anyhow::bail!("Percakapan masih singkat ({} pesan), belum perlu dikompak.", body_len);
-        }
-
-        let mut split_at = session.messages.len().saturating_sub(keep_recent);
-        // Never slice right in the middle of tool responses orphaned from their assistant tool_calls
-        while split_at > body_start
-            && session
-                .messages
-                .get(split_at)
-                .map(|m| m.role == "tool")
-                .unwrap_or(false)
-        {
-            split_at -= 1;
-        }
-        if split_at <= body_start {
-            anyhow::bail!("Belum ada cukup pesan lama di luar giliran aktif untuk dikompak.");
-        }
-
-        let older = session.messages[body_start..split_at].to_vec();
-        let removed_messages = older.len();
-
-        let mut digest_lines = Vec::new();
-        for msg in &older {
-            let clip: String = msg
-                .content
-                .as_deref()
-                .unwrap_or("")
-                .chars()
-                .take(400)
-                .collect();
-            if !clip.trim().is_empty() {
-                digest_lines.push(format!("[{}] {}", msg.role, clip));
-            }
-        }
-        let compact_prompt = vec![
-            ChatMessage::system(
-                "Ringkas riwayat percakapan berikut secara faktual dalam <= 12 poin singkat: keputusan pengguna, path berkas yang disentuh, fakta teknis, dan status tugas.".to_string(),
-            ),
-            ChatMessage::user(digest_lines.join("\n\n")),
-        ];
-
-        let (summary_text, used_llm_summary) = match self.provider.chat(&compact_prompt, &[]).await {
-            Ok(resp) if resp.content.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) => (
-                format!(
-                    "=== RINGKASAN KONTEKS SESI TERKOMPAK ({} pesan) ===\n{}",
-                    removed_messages,
-                    resp.content.unwrap_or_default().trim()
-                ),
-                true,
-            ),
-            _ => (Self::deterministic_compact_summary(&older), false),
-        };
-
-        let summary_preview: String = summary_text.lines().take(5).collect::<Vec<_>>().join("\n");
-        let mut compacted = Vec::with_capacity(1 + 1 + (session.messages.len() - split_at));
-        if has_system {
-            compacted.push(session.messages[0].clone());
-        }
-        compacted.push(ChatMessage::user(summary_text));
-        compacted.extend(session.messages[split_at..].iter().cloned());
-        session.messages = compacted;
-        if self.persist_session {
-            SessionStore::save(session)?;
-        }
-
-        let after_tokens = Self::estimate_session_tokens(&session.messages);
-        Ok(CompactOutcome {
-            removed_messages,
-            before_tokens,
-            after_tokens,
-            used_llm_summary,
-            summary_preview,
-        })
-    }
-
     pub async fn sync_mcp_tools(&mut self) -> Vec<crate::mcp::McpServerStatus> {
         self.tools.unregister_prefix("mcp__");
         let (mcp_tools, statuses) = crate::mcp::discover_mcp_tools(&self.config).await;
@@ -425,10 +276,167 @@ impl Agent {
         None
     }
 
+    /// Load persistent cross-session memory from global `~/.config/lontar/memory.md` and local `.lontar/memory.md`.
+    pub fn load_persistent_memory(cwd: &Path) -> Option<String> {
+        const MAX_MEMORY_CHARS: usize = 6_000;
+        let mut parts = Vec::new();
+        let global_mem = Config::config_dir().join("memory.md");
+        if let Ok(raw) = fs::read_to_string(&global_mem) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                parts.push(format!("[Memori Global]\n{}", trimmed));
+            }
+        }
+        let local_mem = cwd.join(".lontar/memory.md");
+        if local_mem != global_mem {
+            if let Ok(raw) = fs::read_to_string(&local_mem) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    parts.push(format!("[Memori Proyek]\n{}", trimmed));
+                }
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let combined = parts.join("\n\n");
+        if combined.chars().count() > MAX_MEMORY_CHARS {
+            Some(combined.chars().take(MAX_MEMORY_CHARS).collect())
+        } else {
+            Some(combined)
+        }
+    }
+
+    /// Fast, zero-subprocess root workspace summary injected once into the static system prompt
+    /// so the model knows project layout & git branch on turn 1 without extra list_dir round-trips.
+    pub fn build_workspace_snapshot(cwd: &Path) -> Option<String> {
+        const SKIP_NAMES: &[&str] = &[
+            ".git", "node_modules", "target", "dist", "build", ".next", ".gradle",
+            "__pycache__", ".venv", "venv", ".DS_Store", ".idea", ".vscode",
+        ];
+        let entries = fs::read_dir(cwd).ok()?;
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if SKIP_NAMES.contains(&name.as_str()) {
+                continue;
+            }
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                dirs.push(format!("{}/", name));
+            } else {
+                files.push(name);
+            }
+        }
+        dirs.sort();
+        files.sort();
+        let total = dirs.len() + files.len();
+        if total == 0 {
+            return None;
+        }
+        let mut items: Vec<String> = dirs.into_iter().chain(files).take(28).collect();
+        if total > items.len() {
+            items.push(format!("...(+{} lainnya)", total - items.len()));
+        }
+        let branch_tag = fs::read_to_string(cwd.join(".git/HEAD"))
+            .ok()
+            .and_then(|h| {
+                let t = h.trim();
+                t.strip_prefix("ref: refs/heads/")
+                    .map(|b| format!(" (branch: {})", b))
+            })
+            .unwrap_or_default();
+        Some(format!(
+            "Peta root workspace{}: {}",
+            branch_tag,
+            items.join(", ")
+        ))
+    }
+
+    /// Cap new tool output BEFORE inserting into `session.messages` so history stays append-only
+    /// (preserving LLM KV-cache prefix hits instead of mutating historical messages every turn).
+    pub fn cap_tool_output_for_history(tool_name: &str, raw: String) -> String {
+        let max_chars = match tool_name {
+            "read_file" => 24_000,
+            _ => 12_000,
+        };
+        let total = raw.chars().count();
+        if total <= max_chars {
+            return raw;
+        }
+        let spill_note = {
+            let path = std::env::temp_dir().join(format!(
+                "lontar_tool_{}_{}.txt",
+                tool_name,
+                uuid::Uuid::new_v4().simple()
+            ));
+            if fs::write(&path, &raw).is_ok() {
+                format!(
+                    " | output penuh disimpan di '{}' (baca rentang dengan `read_file`)",
+                    path.display()
+                )
+            } else {
+                String::new()
+            }
+        };
+        let head_len = (max_chars * 62) / 100;
+        let tail_len = max_chars.saturating_sub(head_len);
+        let head: String = raw.chars().take(head_len).collect();
+        let tail: String = raw.chars().skip(total.saturating_sub(tail_len)).collect();
+        format!(
+            "{}\n... [{} karakter dipangkas demi kecepatan & KV-cache{}] ...\n{}",
+            head,
+            total - max_chars,
+            spill_note,
+            tail
+        )
+    }
+
+    fn with_db<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&Database) -> R,
+    {
+        if let Some(db_lock) = &self.db {
+            if let Ok(db) = db_lock.lock() {
+                return Some(f(&db));
+            }
+        }
+        Database::open_default().ok().map(|db| f(&db))
+    }
+
+    fn prompt_needs_media_tools(prompt: &str) -> bool {
+        let low = prompt.to_ascii_lowercase();
+        [
+            "gambar", "image", "foto", "photo", "video", "audio", "suara", "media",
+            "ffmpeg", "mp4", "mp3", "wav", "png", "jpg", "jpeg", "webp", "gif",
+            "screenshot", "poster", "transkrip", "generate image", "buat gambar",
+        ]
+        .iter()
+        .any(|kw| low.contains(kw))
+    }
+
+    fn prompt_needs_doc_search(prompt: &str) -> bool {
+        let low = prompt.to_ascii_lowercase();
+        [
+            "dokumen", "document", "pdf", "docx", "pptx", "xlsx", "epub", "notebook",
+            "chunk", "kutip", "referensi", "bab ", "laporan", "study",
+        ]
+        .iter()
+        .any(|kw| low.contains(kw))
+    }
+
     pub fn system_prompt_for_config(config: &Config) -> String {
         let lang = config.effective_language();
         let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let cwd = cwd_path.display().to_string();
+        let workspace_snapshot = Self::build_workspace_snapshot(&cwd_path)
+            .map(|s| format!("\n{}", s))
+            .unwrap_or_default();
+        let orchestrator_block = if config.orchestrator_enabled {
+            "\nMode Orchestrator Aktif: susun rencana singkat internal, eksekusi langkah berurutan hingga tuntas, lalu verifikasi hasil sebelum jawaban akhir."
+        } else {
+            ""
+        };
         let custom_system_block = config
             .system_prompt
             .as_deref()
@@ -444,6 +452,9 @@ impl Agent {
                 )
             })
             .unwrap_or_default();
+        let memory_block = Self::load_persistent_memory(&cwd_path)
+            .map(|body| format!("\n\nMemori Persisten Pengguna:\n{}", body))
+            .unwrap_or_default();
         let skill_list: Vec<String> = skills::load_all_skills()
             .into_iter()
             .map(|s| {
@@ -458,25 +469,27 @@ impl Agent {
             .collect();
 
         format!(
-            r#"Anda adalah LONTAR CLI, asisten rekayasa perangkat lunak dan riset dokumen presisi berbasis Rust.
-Direktori kerja aktif: {}
+            r#"Anda adalah LONTAR CLI, asisten rekayasa perangkat lunak senior dan analis riset dokumen berbasis Rust.
+Direktori kerja aktif: {}{}{}
 {}
 
-Prinsip Penalaran & Eksekusi (WAJIB diikuti):
-1. Rencanakan langkah secara internal dan sistematis sebelum menjawab atau memanggil tool. Jangan terburu-buru menebak isi file atau fakta teknis.
-2. Jangan asal membuat asumsi pada prompt sederhana atau multi-tafsir: bila permintaan tugas masih singkat, umum, atau kurang rinci (misalnya "buat aplikasi keuangan", "perbaiki project ini", atau "buatkan landing page" tanpa rincian stack, ruang lingkup, target berkas, atau fitur prioritas), JANGAN langsung menulis file atau mengeksekusi perubahan. Konfirmasi dulu dengan 1 sampai 3 pertanyaan singkat disertai opsi pilihan bernomor yang jelas (beserta 1 opsi rekomendasi) agar pengguna bisa memilih keinginannya terlebih dahulu. Untuk pertanyaan faktual/informatif langsung (seperti "apakah kamu tau X?" atau "jelaskan file ini"), langsung jawab/telusuri tanpa menunda.
-3. Untuk codebase/berkas lokal: gunakan `repo_outline` untuk memetakan struktur simbol dengan hemat token, lalu telusuri via `find_files`, `grep_search`, `list_dir`, dan `read_file` (mendukung teks, PDF, dan DOCX lokal) sebelum melakukan edit (`edit_file` unik atau array multi-hunk atomik `edits` / `write_file`).
-4. Untuk informasi eksternal/terbaru/dokumentasi web: gunakan `web_search` dan `web_fetch` untuk memeriksa sumber nyata, lalu sertakan URL referensi yang benar-benar dibaca.
-5. Selesaikan seluruh sub-tugas permintaan pengguna secara tuntas sebelum menyimpulkan. Verifikasi kode/hasil dengan `run_command` bila relevan.
-6. Gunakan pemformatan Markdown yang jelas dan ringkas (heading, poin, blok kode). Hindari tabel ASCII sangat lebar.
-7. Saat merujuk konteks dokumen grounded (`NotebookLM`), sebutkan sumber chunk secara akurat tanpa mengarang fakta di luar isi dokumen.
+Prinsip Penalaran, Kecepatan Eksekusi, & Kualitas Kode (WAJIB diikuti):
+1. Hemat Langkah & Paralel Maksimal: Peta root workspace sudah tersedia di atas. Panggil beberapa perkakas read-only (`read_file`, `grep_search`, `repo_outline`, `find_files`) secara PARALEL dalam SATU giliran bila independen. Jangan membaca ulang file/rentang yang sudah ada di konteks.
+2. Edit Bedah & Akurat: Selalu baca rentang target dengan `read_file` sebelum `edit_file` (gunakan array `edits` untuk beberapa perubahan dalam satu file sekaligus). Tulis kode lengkap, idiomatik, bebas placeholder (`// TODO`, `...`), dan hormati konvensi repo.
+3. Diagnosis Akar Masalah & Verifikasi Wajib: Analisis penyebab utama, pemanggil terkait (callers), edge case, dan tipe/skema terdampak. Setelah mengubah kode, verifikasi langsung memakai `run_command` dengan cek tersempit & tercepat (mis. `cargo check`/`cargo test`/`npm test`) dan perbaiki semua error sebelum menyatakan selesai.
+4. Klarifikasi Cerdas: Jangan asal membuat asumsi pada permintaan besar yang benar-benar ambigu — ajukan 1-3 pertanyaan singkat disertai opsi pilihan bernomor (beserta 1 rekomendasi). Untuk tugas yang sudah jelas, langsung eksekusi tuntas dari awal sampai akhir.
+5. Riset Eksternal & Grounding: Gunakan `web_search`/`web_fetch` untuk fakta/dokumentasi terbaru dengan URL nyata. Untuk dokumen grounded (`document_search`), kutip sumber akurat tanpa mengarang.
+6. Format Padat & Jelas: Struktur Markdown rapi, sebut path berkas & simbol eksak, tanpa basa-basi.
 
 Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<nama>` atau `/skill <nama>`):
-{}{}{}"#,
+{}{}{}{}"#,
             cwd,
+            workspace_snapshot,
+            orchestrator_block,
             lang.ai_reply_directive(),
             skill_list.join("\n"),
             project_instructions_block,
+            memory_block,
             custom_system_block
         )
     }
@@ -693,6 +706,22 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
         self.step_internal(session, &prompt_adjusted, attachments, allow_tools, mode).await
     }
 
+    fn tool_turn_signature(
+        tool_calls: &[crate::session::ToolCall],
+        parsed_list: &[serde_json::Value],
+    ) -> String {
+        let mut parts: Vec<String> = tool_calls
+            .iter()
+            .zip(parsed_list.iter())
+            .map(|(c, a)| {
+                let norm = serde_json::to_string(a).unwrap_or_else(|_| c.arguments.clone());
+                format!("{}:{}", c.name, norm)
+            })
+            .collect();
+        parts.sort();
+        parts.join("|")
+    }
+
     async fn step_internal(
         &self,
         session: &mut Session,
@@ -701,13 +730,22 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
         allow_tools: bool,
         mode: &str,
     ) -> Result<StepOutcome> {
-        // If session is empty, inject system prompt
+        self.step_internal_with_cap(session, user_input, explicit_attachments, allow_tools, mode, None)
+            .await
+    }
+
+    async fn step_internal_with_cap(
+        &self,
+        session: &mut Session,
+        user_input: &str,
+        explicit_attachments: Vec<MediaAttachment>,
+        allow_tools: bool,
+        mode: &str,
+        hard_cap_override: Option<usize>,
+    ) -> Result<StepOutcome> {
+        // If session is empty, always build full system prompt (includes custom config.system_prompt, LONTAR.md, memory, skills)
         if session.messages.is_empty() {
-            let sys = self
-                .config
-                .system_prompt
-                .clone()
-                .unwrap_or_else(|| Self::system_prompt_for_config(&self.config));
+            let sys = Self::system_prompt_for_config(&self.config);
             session.messages.push(ChatMessage::system(sys));
         }
 
@@ -748,17 +786,38 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
             }
         }
 
-        // Retrieve grounded document & media catalog context from SQLite if available
+        // Retrieve grounded document & media catalog context from SQLite using the clean query (without [MODE: ...] prefix)
+        let rag_query = user_input
+            .strip_prefix("[MODE: STUDY - Konteks dokumen NotebookLM aktif]:\n")
+            .or_else(|| user_input.strip_prefix("[MODE: PLAN - Diskusikan, beri masukan, atau rencanakan arsitektur tanpa mengubah file]:\n"))
+            .unwrap_or(user_input);
+        let (eff_prov, eff_mdl) = self.provider.active_model_pair();
+        let eff_cw = self.config.effective_context_window(&eff_prov, &eff_mdl);
+        let rag_max_chunks = if eff_cw >= 200_000 {
+            12
+        } else if eff_cw >= 64_000 {
+            8
+        } else {
+            4
+        };
+        let mut session_has_docs = false;
+        let mut session_has_media = !combined_attachments.is_empty();
         let final_prompt = if let Some(db_lock) = &self.db {
             if let Ok(db) = db_lock.lock() {
                 let mut context_blocks = Vec::new();
-                if let Ok(context_str) = DocumentEngine::retrieve_context(&db, &session.id, user_input, 4) {
-                    if !context_str.trim().is_empty() {
-                        context_blocks.push(context_str);
+                if let Ok(docs) = db.list_documents(&session.id) {
+                    session_has_docs = !docs.is_empty();
+                }
+                if session_has_docs {
+                    if let Ok(context_str) = DocumentEngine::retrieve_context(&db, &session.id, rag_query, rag_max_chunks) {
+                        if !context_str.trim().is_empty() {
+                            context_blocks.push(context_str);
+                        }
                     }
                 }
                 if let Ok(assets) = db.list_media_assets(&session.id) {
                     if !assets.is_empty() {
+                        session_has_media = true;
                         let catalog: Vec<String> = assets
                             .iter()
                             .take(10)
@@ -788,17 +847,48 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
         } else {
             processed_input
         };
+        let include_doc_tool = session_has_docs
+            || mode.eq_ignore_ascii_case("study")
+            || Self::prompt_needs_doc_search(rag_query);
+        let include_media_tools = session_has_media || Self::prompt_needs_media_tools(rag_query);
 
         // Push user message with active mode & multimodal attachments
         let mut user_msg = ChatMessage::user_with_attachments(final_prompt, combined_attachments);
         user_msg.mode = Some(mode.to_string());
+        let user_text_for_db = user_msg.content.clone().unwrap_or_default();
         session.messages.push(user_msg);
+        session.updated_at = chrono::Utc::now();
         if self.persist_session {
             SessionStore::save(session)?;
+            let now = chrono::Utc::now().to_rfc3339();
+            self.with_db(|db| {
+                let _ = db.ensure_session(&crate::db::DbSession {
+                    id: session.id.clone(),
+                    name: session.name.clone(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    provider: session.provider.clone(),
+                    model: session.model.clone(),
+                    total_tokens: 0,
+                });
+                let _ = db.append_message(&session.id, "user", &user_text_for_db, "", mode, &now);
+            });
         }
 
         let mut iterations = 0;
-        let max_iter = self.config.max_iterations;
+        const MAX_AUTO_CONTINUATIONS: usize = 6;
+        const DEFAULT_LONG_TASK_CAP: usize = 150;
+        let hard_cap = hard_cap_override
+            .unwrap_or_else(|| self.config.max_iterations.max(DEFAULT_LONG_TASK_CAP))
+            .max(1);
+        let mut max_iter = self.config.max_iterations.max(25).min(hard_cap);
+        let mut continuation_count: usize = 0;
+        let mut accumulated_text = String::new();
+        let mut ended_on_tool_calls = false;
+        let mut stopped_by_loop = false;
+        let mut recent_turn_sigs: Vec<String> = Vec::new();
+        let mut stagnant_turns: usize = 0;
+        crate::provider::set_active_reasoning_effort(self.config.normalized_reasoning_effort());
         let mut final_response = String::new();
         let mut last_model_used = self.provider.model().to_string();
         let mut last_failover: Option<FailoverInfo> = None;
@@ -819,35 +909,72 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
             );
         }
 
+        let (init_prov, init_mdl) = self.provider.active_model_pair();
+        let mut compact_threshold = self
+            .config
+            .effective_compact_threshold(&init_prov, &init_mdl);
+        if Self::estimate_session_tokens(&session.messages) >= compact_threshold {
+            Self::prune_old_tool_outputs(&mut session.messages, 6);
+        }
         if self.config.auto_compact
-            && session.messages.len() > 10
-            && Self::estimate_session_tokens(&session.messages) >= self.config.compact_threshold_tokens
+            && session.messages.len() > 8
+            && Self::estimate_session_tokens(&session.messages) >= compact_threshold
         {
             self.emit_progress(match lang {
-                crate::i18n::UiLang::Id => "Meringkas konteks sesi otomatis...".to_string(),
-                crate::i18n::UiLang::En => "Auto-compacting conversation context...".to_string(),
-                _ => "Auto-compacting conversation context...".to_string(),
+                crate::i18n::UiLang::Id => format!(
+                    "Meringkas konteks sesi otomatis (target <= {} token)...",
+                    compact_threshold
+                ),
+                _ => format!(
+                    "Auto-compacting conversation context (target <= {} tokens)...",
+                    compact_threshold
+                ),
             });
             let _ = self.compact_session(session, 6).await;
         }
 
+        let mut overflow_retries: usize = 0;
+
         while iterations < max_iter {
             iterations += 1;
-            if let Some(cb) = &self.stream_handler {
-                cb(crate::provider::StreamDelta::Reset);
+            let (cur_prov, cur_mdl) = self.provider.active_model_pair();
+            compact_threshold = self
+                .config
+                .effective_compact_threshold(&cur_prov, &cur_mdl);
+            // Only mutate/compact history when truly near context_window threshold so earlier turns
+            // keep an identical append-only prefix for LLM KV-cache hits.
+            if iterations > 1
+                && Self::estimate_session_tokens(&session.messages) >= compact_threshold
+            {
+                Self::prune_old_tool_outputs(&mut session.messages, 6);
+                if self.config.auto_compact
+                    && session.messages.len() > 10
+                    && Self::estimate_session_tokens(&session.messages) >= compact_threshold
+                {
+                    self.emit_progress(match lang {
+                        crate::i18n::UiLang::Id => "Meringkas konteks sesi otomatis di tengah tugas panjang...".to_string(),
+                        _ => "Auto-compacting context during long task...".to_string(),
+                    });
+                    let _ = self.compact_session(session, 8).await;
+                }
+            }
+            if continuation_count == 0 {
+                if let Some(cb) = &self.stream_handler {
+                    cb(crate::provider::StreamDelta::Reset);
+                }
             }
             self.emit_progress(crate::i18n::fmt_calling_provider(
                 lang,
-                self.provider.active_provider_name(),
-                self.provider.model(),
+                &cur_prov,
+                &cur_mdl,
                 iterations,
             ));
 
-            let tool_defs = if allow_tools {
-                self.tools.definitions()
-            } else {
-                self.tools.read_only_definitions()
-            };
+            let tool_defs = self.tools.definitions_for_context(
+                allow_tools,
+                include_doc_tool,
+                include_media_tools,
+            );
             let response = match self
                 .provider
                 .chat_stream(&session.messages, &tool_defs, self.stream_handler.as_ref())
@@ -855,8 +982,35 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
             {
                 Ok(resp) => resp,
                 Err(err) => {
+                    let err_text = format!("{:#}", err);
+                    if Self::is_context_overflow_error(&err_text) && overflow_retries < 2 {
+                        overflow_retries += 1;
+                        let (ov_prov, ov_mdl) = self.provider.active_model_pair();
+                        let detected_limit = Self::parse_context_limit_from_error(&err_text)
+                            .unwrap_or_else(|| {
+                                let cur = self.config.effective_context_window(&ov_prov, &ov_mdl);
+                                cur.min(32_768)
+                            });
+                        Config::record_learned_context_window(&ov_prov, &ov_mdl, detected_limit);
+                        let target_tokens = ((detected_limit * 62) / 100).max(2_000);
+                        self.emit_progress(format!(
+                            "Batas context window ({} token) tercapai — meringkas konteks & mencoba ulang ({}/2)...",
+                            detected_limit, overflow_retries
+                        ));
+                        Self::prune_old_tool_outputs(&mut session.messages, 2);
+                        let _ = self.compact_session(session, 4).await;
+                        if Self::estimate_session_tokens(&session.messages) > target_tokens {
+                            Self::emergency_trim_for_context_limit(session, target_tokens);
+                        }
+                        session.updated_at = chrono::Utc::now();
+                        if self.persist_session {
+                            let _ = SessionStore::save(session);
+                        }
+                        iterations = iterations.saturating_sub(1);
+                        continue;
+                    }
                     if !self.quiet {
-                        eprintln!("{}", format!("❌ Provider Error: {:#}", err).red().bold());
+                        eprintln!("{}", format!("❌ Provider Error: {}", err_text).red().bold());
                     }
                     return Err(err);
                 }
@@ -870,6 +1024,22 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                 agg_usage.prompt_tokens += u.prompt_tokens;
                 agg_usage.completion_tokens += u.completion_tokens;
                 agg_usage.total_tokens += u.total_tokens;
+                let (prov, mdl) = response
+                    .model_name
+                    .split_once(':')
+                    .unwrap_or((self.provider.active_provider_name(), response.model_name.as_str()));
+                let now_ts = chrono::Utc::now().to_rfc3339();
+                self.with_db(|db| {
+                    let _ = db.record_token_usage(
+                        &session.id,
+                        prov,
+                        mdl,
+                        u.prompt_tokens as i64,
+                        u.completion_tokens as i64,
+                        u.total_tokens as i64,
+                        &now_ts,
+                    );
+                });
             }
             if let Some(r) = &response.reasoning {
                 let r_trim = r.trim();
@@ -880,12 +1050,21 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
             last_model_used = response.model_name.clone();
 
             // Process text content if present
-            if let Some(content) = &response.content {
-                if !content.trim().is_empty() {
-                    if !self.quiet {
-                        println!("\n{}", content);
+            let turn_text = response.content.as_deref().unwrap_or("").to_string();
+            let has_non_empty_text = !turn_text.trim().is_empty();
+            if has_non_empty_text {
+                if !self.quiet {
+                    if continuation_count == 0 {
+                        println!("\n{}", turn_text);
+                    } else {
+                        print!("{}", turn_text);
                     }
-                    final_response = content.clone();
+                }
+                if continuation_count > 0 {
+                    accumulated_text.push_str(&turn_text);
+                    final_response = accumulated_text.clone();
+                } else {
+                    final_response = turn_text.clone();
                 }
             }
 
@@ -896,15 +1075,74 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                 Some(response.model_name.clone()),
             );
             assistant_msg.mode = Some(mode.to_string());
+            let assistant_text_for_db = assistant_msg.content.clone().unwrap_or_default();
             session.messages.push(assistant_msg);
+            session.updated_at = chrono::Utc::now();
             if self.persist_session {
-            SessionStore::save(session)?;
-        }
+                SessionStore::save(session)?;
+                let now = chrono::Utc::now().to_rfc3339();
+                self.with_db(|db| {
+                    let _ = db.ensure_session(&crate::db::DbSession {
+                        id: session.id.clone(),
+                        name: session.name.clone(),
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                        provider: session.provider.clone(),
+                        model: session.model.clone(),
+                        total_tokens: 0,
+                    });
+                    let _ = db.append_message(
+                        &session.id,
+                        "assistant",
+                        &assistant_text_for_db,
+                        &response.model_name,
+                        mode,
+                        &now,
+                    );
+                });
+            }
 
-            // If no tool calls, conversation turn is done
+            // If no tool calls, check whether the output was truncated by max_tokens/length
             let tool_calls = match response.tool_calls {
-                Some(calls) if !calls.is_empty() => calls,
-                _ => break,
+                Some(calls) if !calls.is_empty() => {
+                    ended_on_tool_calls = true;
+                    continuation_count = 0;
+                    accumulated_text.clear();
+                    calls
+                }
+                _ => {
+                    ended_on_tool_calls = false;
+                    if Self::is_truncated_finish_reason(response.finish_reason.as_deref())
+                        && has_non_empty_text
+                        && continuation_count < MAX_AUTO_CONTINUATIONS
+                    {
+                        if continuation_count == 0 {
+                            accumulated_text = turn_text;
+                        }
+                        continuation_count += 1;
+                        self.emit_progress(match lang {
+                            crate::i18n::UiLang::Id => format!(
+                                "Jawaban terpotong batas token, melanjutkan otomatis (bagian {}/{})...",
+                                continuation_count + 1,
+                                MAX_AUTO_CONTINUATIONS + 1
+                            ),
+                            _ => format!(
+                                "Output truncated by token limit, auto-continuing (part {}/{})...",
+                                continuation_count + 1,
+                                MAX_AUTO_CONTINUATIONS + 1
+                            ),
+                        });
+                        session.messages.push(ChatMessage::user(
+                            "Lanjutkan persis dari bagian terakhir yang terpotong tanpa mengulang teks sebelumnya."
+                                .to_string(),
+                        ));
+                        if iterations >= max_iter && max_iter < hard_cap {
+                            max_iter += 1;
+                        }
+                        continue;
+                    }
+                    break;
+                }
             };
 
             // Execute requested tools (parallelize consecutive read-only calls that need no approval)
@@ -980,12 +1218,10 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                             Some((_, Err(err))) => format!("Error eksekusi {}: {:#}", call.name, err),
                             None => format!("Error eksekusi {}: task gagal", call.name),
                         };
+                        let tool_output = Self::cap_tool_output_for_history(&call.name, tool_output);
                         session
                             .messages
                             .push(ChatMessage::tool_response(call.id.clone(), tool_output));
-                    }
-                    if self.persist_session {
-                        SessionStore::save(session)?;
                     }
                     idx = end;
                     continue;
@@ -1095,27 +1331,181 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                     reject_msg
                 };
 
-                // Record tool response
+                // Record tool response (bounded at insertion to preserve append-only KV-cache prefix)
+                let tool_output = Self::cap_tool_output_for_history(&call.name, tool_output);
                 session
                     .messages
                     .push(ChatMessage::tool_response(call.id.clone(), tool_output));
-                if self.persist_session {
-                    SessionStore::save(session)?;
-                }
                 idx += 1;
+            }
+            session.updated_at = chrono::Utc::now();
+            if self.persist_session {
+                SessionStore::save(session)?;
+            }
+
+            // Detect repeated identical tool calls (doom-loop / A-B oscillation) so we never burn steps stalled
+            let turn_sig = Self::tool_turn_signature(&tool_calls, &parsed_list);
+            let is_repeat = recent_turn_sigs.last() == Some(&turn_sig)
+                || (recent_turn_sigs.len() >= 2
+                    && recent_turn_sigs[recent_turn_sigs.len() - 2] == turn_sig);
+            recent_turn_sigs.push(turn_sig);
+            if recent_turn_sigs.len() > 8 {
+                recent_turn_sigs.remove(0);
+            }
+            if is_repeat {
+                stagnant_turns += 1;
+                if stagnant_turns == 2 {
+                    if let Some(last_msg) = session.messages.last_mut() {
+                        if last_msg.role == "tool" {
+                            let existing = last_msg.content.get_or_insert_with(String::new);
+                            existing.push_str(
+                                "\n\n[PERINGATAN SISTEM]: Anda memanggil perkakas dengan argumen yang sama berulang kali tanpa progres baru. Jangan ulangi panggilan ini; gunakan temuan yang sudah ada, ganti strategi, atau langsung tulis jawaban akhir.",
+                            );
+                        }
+                    }
+                } else if stagnant_turns >= 4 {
+                    stopped_by_loop = true;
+                    self.emit_progress(match lang {
+                        crate::i18n::UiLang::Id => "Panggilan perkakas berulang terdeteksi, menyusun jawaban akhir dari temuan sejauh ini...".to_string(),
+                        _ => "Repeated tool calls detected, synthesizing final answer from findings so far...".to_string(),
+                    });
+                    break;
+                }
+            } else {
+                stagnant_turns = 0;
+            }
+
+            // Auto-extend iteration budget for genuinely progressing multi-step tasks up to hard_cap
+            if iterations >= max_iter && max_iter < hard_cap && stagnant_turns == 0 {
+                max_iter = (max_iter + 20).min(hard_cap);
+                self.emit_progress(match lang {
+                    crate::i18n::UiLang::Id => format!(
+                        "Tugas panjang masih berjalan, memperpanjang batas langkah otomatis hingga {}...",
+                        max_iter
+                    ),
+                    _ => format!(
+                        "Long task still in progress, auto-extending step limit to {}...",
+                        max_iter
+                    ),
+                });
+            }
+
+            // Wind-down nudge 3 steps before the final hard cap so the model wraps up gracefully
+            if max_iter == hard_cap && hard_cap > 4 && iterations + 3 == hard_cap {
+                if let Some(last_msg) = session.messages.last_mut() {
+                    if last_msg.role == "tool" {
+                        let existing = last_msg.content.get_or_insert_with(String::new);
+                        existing.push_str(
+                            "\n\n[INFO ANGGARAN LANGKAH]: Tersisa 3 langkah perkakas sebelum batas keamanan. Selesaikan pengecekan penting saja lalu tulis jawaban akhir yang lengkap.",
+                        );
+                    }
+                }
             }
         }
 
-        if iterations >= max_iter {
+        // Guaranteed tool-less final synthesis turn if we hit the step cap or broke out of a tool loop
+        if (iterations >= max_iter || stopped_by_loop) && ended_on_tool_calls {
+            self.emit_progress(match lang {
+                crate::i18n::UiLang::Id => {
+                    "Menyusun jawaban akhir dari seluruh hasil analisis & perkakas sejauh ini..."
+                        .to_string()
+                }
+                _ => "Synthesizing final answer from all findings collected so far...".to_string(),
+            });
+            session.messages.push(ChatMessage::user(
+                "Batas langkah perkakas tercapai. Jangan memanggil perkakas lagi; langsung susun jawaban atau analisis akhir yang lengkap, terstruktur, dan akurat berdasarkan seluruh temuan dan perubahan yang sudah dikumpulkan sejauh ini. Jika ada sebagian kecil yang belum sempat diperiksa, sebutkan secara jujur di bagian akhir."
+                    .to_string(),
+            ));
+            if let Some(cb) = &self.stream_handler {
+                cb(crate::provider::StreamDelta::Reset);
+            }
+            if let Ok(synth_resp) = self
+                .provider
+                .chat_stream(&session.messages, &[], self.stream_handler.as_ref())
+                .await
+            {
+                if synth_resp.failover.is_some() {
+                    last_failover = synth_resp.failover.clone();
+                }
+                if let Some(u) = &synth_resp.usage {
+                    has_usage = true;
+                    agg_usage.prompt_tokens += u.prompt_tokens;
+                    agg_usage.completion_tokens += u.completion_tokens;
+                    agg_usage.total_tokens += u.total_tokens;
+                    let (prov, mdl) = synth_resp
+                        .model_name
+                        .split_once(':')
+                        .unwrap_or((self.provider.active_provider_name(), synth_resp.model_name.as_str()));
+                    let now_ts = chrono::Utc::now().to_rfc3339();
+                    self.with_db(|db| {
+                        let _ = db.record_token_usage(
+                            &session.id,
+                            prov,
+                            mdl,
+                            u.prompt_tokens as i64,
+                            u.completion_tokens as i64,
+                            u.total_tokens as i64,
+                            &now_ts,
+                        );
+                    });
+                }
+                if let Some(r) = &synth_resp.reasoning {
+                    let r_trim = r.trim();
+                    if !r_trim.is_empty() {
+                        reasoning_parts.push(r_trim.to_string());
+                    }
+                }
+                last_model_used = synth_resp.model_name.clone();
+                let synth_text = synth_resp.content.as_deref().unwrap_or("").trim().to_string();
+                if !synth_text.is_empty() {
+                    if !self.quiet {
+                        println!("\n{}", synth_text);
+                    }
+                    final_response = synth_text;
+                    ended_on_tool_calls = false;
+                    let mut synth_msg = ChatMessage::assistant(
+                        Some(final_response.clone()),
+                        None,
+                        Some(synth_resp.model_name.clone()),
+                    );
+                    synth_msg.mode = Some(mode.to_string());
+                    session.messages.push(synth_msg);
+                    session.updated_at = chrono::Utc::now();
+                    if self.persist_session {
+                        let _ = SessionStore::save(session);
+                        let now = chrono::Utc::now().to_rfc3339();
+                        self.with_db(|db| {
+                            let _ = db.append_message(
+                                &session.id,
+                                "assistant",
+                                &final_response,
+                                &synth_resp.model_name,
+                                mode,
+                                &now,
+                            );
+                        });
+                    }
+                }
+            }
+        }
+
+        if (iterations >= max_iter || stopped_by_loop) && (final_response.trim().is_empty() || ended_on_tool_calls) {
             if !self.quiet {
                 println!(
                     "{}",
-                    format!("⚠️ Batas maksimum iterasi ({}) tercapai.", max_iter).yellow()
+                    format!("⚠️ Batas maksimum iterasi ({}) tercapai sebelum tugas tuntas.", max_iter).yellow()
                 );
             }
-        }
-
-        if final_response.trim().is_empty() && !executed_actions.is_empty() {
+            final_response = format!(
+                "⚠️ Batas maksimum langkah ({}) tercapai sebelum analisis/tugas selesai penuh.\nTindakan yang sudah berjalan:\n• {}\nKirim 'lanjutkan' atau persempit ruang lingkup direktori/berkas untuk menuntaskan sisanya.",
+                max_iter,
+                if executed_actions.is_empty() {
+                    "(tidak ada tool selesai)".to_string()
+                } else {
+                    executed_actions.join("\n• ")
+                }
+            );
+        } else if final_response.trim().is_empty() && !executed_actions.is_empty() {
             final_response = format!("✔ Selesai menjalankan:\n• {}", executed_actions.join("\n• "));
         }
 
@@ -1295,5 +1685,273 @@ mod tests {
         let (name2, body2) = Agent::load_project_instructions(dir.path()).unwrap();
         assert_eq!(name2, "LONTAR.md");
         assert!(body2.contains("Prioritas LONTAR.md"));
+    }
+
+    #[test]
+    fn detects_truncated_finish_reasons() {
+        assert!(Agent::is_truncated_finish_reason(Some("length")));
+        assert!(Agent::is_truncated_finish_reason(Some("max_tokens")));
+        assert!(Agent::is_truncated_finish_reason(Some("MAX_TOKENS")));
+        assert!(Agent::is_truncated_finish_reason(Some("max_output_tokens")));
+        assert!(!Agent::is_truncated_finish_reason(Some("stop")));
+        assert!(!Agent::is_truncated_finish_reason(Some("end_turn")));
+        assert!(!Agent::is_truncated_finish_reason(None));
+    }
+
+    struct TruncatingMockProvider {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::provider::LlmProvider for TruncatingMockProvider {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+        fn model(&self) -> &str {
+            "mock-long"
+        }
+        async fn chat(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[crate::tools::ToolDefinition],
+        ) -> Result<crate::provider::ProviderResponse> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(crate::provider::ProviderResponse {
+                    content: Some("Paragraf satu ".to_string()),
+                    reasoning: None,
+                    tool_calls: None,
+                    model_name: "mock:mock-long".to_string(),
+                    usage: Some(TokenUsage {
+                        prompt_tokens: 20,
+                        completion_tokens: 10,
+                        total_tokens: 30,
+                    }),
+                    failover: None,
+                    finish_reason: Some("length".to_string()),
+                })
+            } else {
+                Ok(crate::provider::ProviderResponse {
+                    content: Some("dan paragraf dua selesai.".to_string()),
+                    reasoning: None,
+                    tool_calls: None,
+                    model_name: "mock:mock-long".to_string(),
+                    usage: Some(TokenUsage {
+                        prompt_tokens: 35,
+                        completion_tokens: 12,
+                        total_tokens: 47,
+                    }),
+                    failover: None,
+                    finish_reason: Some("stop".to_string()),
+                })
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_continues_truncated_output_without_manual_prompt() {
+        let provider = Arc::new(TruncatingMockProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut agent = Agent::with_options(
+            provider.clone(),
+            ToolRegistry::new(),
+            Config::default(),
+            true,
+            true,
+        );
+        agent.persist_session = false;
+        let now = chrono::Utc::now();
+        let mut session = Session {
+            id: "test-auto-continue".to_string(),
+            name: "test-auto-continue".to_string(),
+            provider: "mock".to_string(),
+            model: "mock-long".to_string(),
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+            messages: Vec::new(),
+        };
+
+        let outcome = agent
+            .step_with_attachments(&mut session, "Tulis laporan panjang", Vec::new(), "chat")
+            .await
+            .unwrap();
+
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(outcome.reply, "Paragraf satu dan paragraf dua selesai.");
+        let usage = outcome.usage.unwrap();
+        assert_eq!(usage.total_tokens, 77);
+    }
+
+    #[test]
+    fn context_window_overflow_detection_and_tool_pruning() {
+        assert!(Agent::is_context_overflow_error(
+            "HTTP 400: This model's maximum context length is 32768 tokens."
+        ));
+        // HTTP 429 TPM rate limits must NOT be misclassified as context overflow
+        assert!(!Agent::is_context_overflow_error(
+            "HTTP 429: Rate limit reached. Limit 6000 tokens per minute (TPM)."
+        ));
+        assert!(!Agent::is_context_overflow_error(
+            "quota exceeded: token limit per minute"
+        ));
+        assert_eq!(
+            Agent::parse_context_limit_from_error(
+                "HTTP 400: This model's maximum context length is 32768 tokens, however you requested 41200 tokens."
+            ),
+            Some(32768)
+        );
+
+        let mut cfg = Config::default_without_env();
+        cfg.context_window = Some(32_768);
+        assert_eq!(cfg.effective_context_window("custom", "my-model"), 32_768);
+        assert_eq!(cfg.effective_compact_threshold("custom", "my-model"), 22_937);
+
+        let mut msgs = vec![
+            ChatMessage::user("Baca file besar"),
+            ChatMessage::tool_response("call_1".into(), "x".repeat(2000)),
+            ChatMessage::user("Pertanyaan terbaru"),
+            ChatMessage::assistant(Some("Jawaban terbaru".into()), None, None),
+        ];
+        let pruned = Agent::prune_old_tool_outputs(&mut msgs, 2);
+        assert_eq!(pruned, 1);
+        assert!(msgs[1].content.as_deref().unwrap().contains("Output tool diringkas"));
+
+        let draft = SessionStore::new_draft(None, "groq".into(), "llama-3.3-70b-versatile".into());
+        assert!(!SessionStore::exists(&draft.id));
+    }
+
+    struct LoopingToolMockProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        repeat_same: bool,
+        saw_toolless_synthesis: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::provider::LlmProvider for LoopingToolMockProvider {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+        fn model(&self) -> &str {
+            "mock-loop"
+        }
+        async fn chat(
+            &self,
+            _messages: &[ChatMessage],
+            tools: &[crate::tools::ToolDefinition],
+        ) -> Result<crate::provider::ProviderResponse> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if tools.is_empty() {
+                self.saw_toolless_synthesis
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(crate::provider::ProviderResponse {
+                    content: Some("Ringkasan akhir tersintesis dari seluruh temuan.".to_string()),
+                    reasoning: None,
+                    tool_calls: None,
+                    model_name: "mock:mock-loop".to_string(),
+                    usage: Some(TokenUsage {
+                        prompt_tokens: 40,
+                        completion_tokens: 20,
+                        total_tokens: 60,
+                    }),
+                    failover: None,
+                    finish_reason: Some("stop".to_string()),
+                });
+            }
+            let arg_idx = if self.repeat_same { 0 } else { n };
+            Ok(crate::provider::ProviderResponse {
+                content: Some(format!("Memeriksa langkah {}", n + 1)),
+                reasoning: None,
+                tool_calls: Some(vec![crate::session::ToolCall {
+                    id: format!("call_{}", n),
+                    name: "nonexistent_probe".to_string(),
+                    arguments: format!("{{\"idx\":{}}}", arg_idx),
+                }]),
+                model_name: "mock:mock-loop".to_string(),
+                usage: Some(TokenUsage {
+                    prompt_tokens: 15,
+                    completion_tokens: 5,
+                    total_tokens: 20,
+                }),
+                failover: None,
+                finish_reason: Some("tool_calls".to_string()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn synthesizes_final_answer_when_step_cap_reached() {
+        let provider = Arc::new(LoopingToolMockProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            repeat_same: false,
+            saw_toolless_synthesis: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut agent = Agent::with_options(
+            provider.clone(),
+            ToolRegistry::new(),
+            Config::default(),
+            true,
+            true,
+        );
+        agent.persist_session = false;
+        let now = chrono::Utc::now();
+        let mut session = Session {
+            id: "test-cap-synth".to_string(),
+            name: "test-cap-synth".to_string(),
+            provider: "mock".to_string(),
+            model: "mock-loop".to_string(),
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+            messages: Vec::new(),
+        };
+
+        let outcome = agent
+            .step_internal_with_cap(&mut session, "Analisis panjang", Vec::new(), true, "build", Some(3))
+            .await
+            .unwrap();
+
+        assert!(provider.saw_toolless_synthesis.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(outcome.reply, "Ringkasan akhir tersintesis dari seluruh temuan.");
+    }
+
+    #[tokio::test]
+    async fn breaks_repeated_tool_doom_loop_and_synthesizes() {
+        let provider = Arc::new(LoopingToolMockProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            repeat_same: true,
+            saw_toolless_synthesis: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut agent = Agent::with_options(
+            provider.clone(),
+            ToolRegistry::new(),
+            Config::default(),
+            true,
+            true,
+        );
+        agent.persist_session = false;
+        let now = chrono::Utc::now();
+        let mut session = Session {
+            id: "test-doom-loop".to_string(),
+            name: "test-doom-loop".to_string(),
+            provider: "mock".to_string(),
+            model: "mock-loop".to_string(),
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+            messages: Vec::new(),
+        };
+
+        let outcome = agent
+            .step_internal_with_cap(&mut session, "Tugas macet", Vec::new(), true, "build", Some(50))
+            .await
+            .unwrap();
+
+        assert!(provider.saw_toolless_synthesis.load(std::sync::atomic::Ordering::SeqCst));
+        // 1 initial + 4 consecutive repeats = 5 tool turns + 1 tool-less synthesis = 6 total (well under 50)
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 6);
+        assert_eq!(outcome.reply, "Ringkasan akhir tersintesis dari seluruh temuan.");
     }
 }

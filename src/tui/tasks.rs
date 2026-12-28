@@ -30,6 +30,7 @@ pub enum BgTaskOutput {
     MediaAction { summary: String, generated_path: Option<String> },
     TestResult { status: String, output: String, duration_ms: i64 },
     ConfirmTool { request: ToolConfirmRequest, responder: tokio::sync::oneshot::Sender<bool> },
+    AgentError { error: String, session: Session, completed_steps: usize },
     Error(String),
 }
 
@@ -91,10 +92,10 @@ pub(crate) fn spawn_agent_task_with_media(
         };
         let _ = stream_tx.try_send(msg);
     }));
-    let active_prov = agent.provider.active_provider_name().to_string();
-    let active_mdl = agent.provider.model().to_string();
+    let (active_prov, active_mdl) = agent.provider.active_model_pair();
     agent.update_provider(&active_prov, Some(&active_mdl));
 
+    let initial_msg_count = sess.messages.len();
     tokio::spawn(async move {
         if !agent.config.mcp_servers.is_empty()
             && !agent.tools.definitions().iter().any(|t| t.name.starts_with("mcp__"))
@@ -142,7 +143,18 @@ pub(crate) fn spawn_agent_task_with_media(
                 let _ = tx.send(msg).await;
             }
             Err(e) => {
-                let _ = tx.send(BgTaskOutput::Error(e.to_string())).await;
+                let start = initial_msg_count.min(sess.messages.len());
+                let completed_steps = sess.messages[start..]
+                    .iter()
+                    .filter(|m| m.role == "tool")
+                    .count();
+                let _ = tx
+                    .send(BgTaskOutput::AgentError {
+                        error: e.to_string(),
+                        session: sess,
+                        completed_steps,
+                    })
+                    .await;
             }
         }
     })

@@ -173,6 +173,23 @@ fn test_tui_apply_failover_and_configured_custom_provider_preserve() {
     assert!(gemini_in_modal.iter().any(|m| m.model_id == "gemini-3.5-flash-lite" && m.tag == "● Active"));
     assert!(gemini_in_modal.iter().any(|m| m.model_id == "gemini-3.8-flash"));
     assert!(!gemini_in_modal.iter().any(|m| m.model_id == "gemini-3.5-flash"));
+
+    // Transient failover (rate limit / timeout / 5xx) must NOT overwrite the user's primary selection
+    let transient_badge = app.apply_failover_with_save(
+        Some(FailoverInfo {
+            from_provider: "gemini".to_string(),
+            from_model: "gemini-3.5-flash-lite".to_string(),
+            to_provider: "local-vllm".to_string(),
+            to_model: "qwen2.5".to_string(),
+            reason: "rate limit sementara (RPM/TPM) [HTTP 429: RPM burst]".to_string(),
+            discovered_models: None,
+        }),
+        false,
+    );
+    assert_eq!(app.active_provider, "gemini");
+    assert_eq!(app.active_model, "gemini-3.5-flash-lite");
+    assert_eq!(transient_badge, "qwen2.5 local-vllm (failover)");
+    assert!(app.messages.iter().any(|m| m.sender == "System" && m.text.contains("Failover sementara")));
 }
 
 #[test]
@@ -581,10 +598,161 @@ fn test_tui_language_slash_and_modal_switching() {
     assert_eq!(app.ui_lang(), UiLang::Ja);
     assert!(app.messages.iter().any(|m| m.text.contains("日本語")));
 
-    for cmd in ["/compact", "/undo", "/mcp"] {
+    for cmd in ["/compact", "/undo", "/mcp", "/queue"] {
         app.input = cmd[..3].to_string();
         let m: Vec<&str> = app.get_matching_slash_commands().into_iter().map(|s| s.name).collect();
         assert!(m.contains(&cmd), "Missing slash command {} for prefix {}", cmd, app.input);
     }
     assert!(app.streaming_text.is_empty());
+}
+
+#[test]
+fn test_tui_edit_and_delete_queued_prompts() {
+    use lontar::tui::state::QueuedPrompt;
+
+    let session = make_in_memory_session("groq", "llama-3.3-70b-versatile");
+    let mut cfg = Config::default_without_env();
+    cfg.groq_api_key = Some("gsk-queue-test".to_string());
+    cfg.default_provider = "groq".to_string();
+
+    let mut app = TuiApp::new(session, cfg, false).unwrap();
+    app.prompt_queue.push_back(QueuedPrompt {
+        prompt: "Prompt antrean pertama".to_string(),
+        mode: "build".to_string(),
+        artifact_path: None,
+        display_text: "Prompt antrean pertama".to_string(),
+    });
+    app.queued_media.push_back(Vec::new());
+    app.prompt_queue.push_back(QueuedPrompt {
+        prompt: "Prompt antrean kedua".to_string(),
+        mode: "build".to_string(),
+        artifact_path: None,
+        display_text: "Prompt antrean kedua".to_string(),
+    });
+    app.queued_media.push_back(Vec::new());
+
+    // 1. In-place edit of item #1 via `/queue edit 1 <teks baru>`
+    app.handle_queue_command("/queue edit 1 Prompt pertama direvisi");
+    assert_eq!(app.prompt_queue.len(), 2);
+    assert_eq!(app.prompt_queue[0].prompt, "Prompt pertama direvisi");
+    assert_eq!(app.prompt_queue[0].display_text, "Prompt pertama direvisi");
+
+    // 2. Pop last queued prompt into composer (same path as Ctrl+Y / `/queue edit`)
+    let popped = app.pop_last_queued_for_edit().expect("should pop last queued");
+    assert_eq!(popped.prompt, "Prompt antrean kedua");
+    assert_eq!(app.input, "Prompt antrean kedua");
+    assert_eq!(app.cursor_position, app.input.chars().count());
+    assert_eq!(app.prompt_queue.len(), 1);
+    assert_eq!(app.queued_media.len(), 1);
+
+    // 3. Delete remaining queued prompt #1 via `/queue del 1`
+    app.handle_queue_command("/queue del 1");
+    assert!(app.prompt_queue.is_empty());
+    assert!(app.queued_media.is_empty());
+
+    // 4. Accidental 2000-char paste -> Ctrl+A arm + clear_input wipes all instantly
+    app.input = "x".repeat(2000);
+    app.cursor_position = 2000;
+    app.input_select_all_armed = true;
+    app.clear_input();
+    assert!(app.input.is_empty());
+    assert_eq!(app.cursor_position, 0);
+    assert!(!app.input_select_all_armed);
+}
+
+#[test]
+fn test_smart_retry_resumes_after_partial_tool_progress_and_formats_timeout_detail() {
+    use lontar::session::{ChatMessage, ToolCall};
+    use lontar::tui::{format_api_error, ChatMessageItem};
+
+    let cfg = Config::default_without_env();
+    let mut session = make_in_memory_session("inferway2", "qwen/qwen4-35b-a3b-uncensored");
+    session.messages.push(ChatMessage::user("Refactor modul A dan B"));
+    session.messages.push(ChatMessage::assistant(
+        None,
+        Some(vec![ToolCall {
+            id: "call_1".to_string(),
+            name: "edit_file".to_string(),
+            arguments: r#"{"path":"src/a.rs"}"#.to_string(),
+        }]),
+        Some("inferway2:qwen/qwen4-35b-a3b-uncensored".to_string()),
+    ));
+    session.messages.push(ChatMessage::tool_response(
+        "call_1".to_string(),
+        "Berhasil mengedit src/a.rs".to_string(),
+    ));
+
+    let mut app = TuiApp::new(session, cfg, false).unwrap();
+    app.last_submitted_prompt = Some(("Refactor modul A dan B".to_string(), Vec::new()));
+    app.messages.push(ChatMessageItem {
+        sender: "User".to_string(),
+        text: "Refactor modul A dan B".to_string(),
+        reasoning: None,
+        tokens: None,
+        mode_name: "Build".to_string(),
+        mode_color: ratatui::style::Color::Yellow,
+        model_info: "qwen4 inferway2".to_string(),
+    });
+    app.messages.push(ChatMessageItem {
+        sender: "Error".to_string(),
+        text: "✖ inferway2: Gagal terhubung ke jaringan provider".to_string(),
+        reasoning: None,
+        tokens: None,
+        mode_name: "Build".to_string(),
+        mode_color: ratatui::style::Color::Yellow,
+        model_info: "qwen4 inferway2".to_string(),
+    });
+
+    assert!(app.has_partial_progress_after_last_user());
+    let (resume_prompt, resume_media) = app
+        .prepare_retry_or_regenerate()
+        .expect("should produce resume prompt");
+    assert!(resume_prompt.contains("Lanjutkan langsung"));
+    assert!(resume_media.is_empty());
+    // Must preserve the completed tool step in session history instead of wiping it
+    assert_eq!(app.session.messages.iter().filter(|m| m.role == "tool").count(), 1);
+    // Error banner popped, original User message preserved
+    assert_eq!(app.messages.last().map(|m| m.sender.as_str()), Some("User"));
+
+    // Timeout formatting must retain real provider name & duration detail
+    let formatted = format_api_error(
+        "koneksi timeout pada provider inferway2 (tidak ada respons dalam 90 detik)",
+    );
+    assert!(formatted.contains("inferway2"), "got: {}", formatted);
+    assert!(formatted.contains("90 detik"), "got: {}", formatted);
+}
+
+#[test]
+fn test_tui_cached_selection_and_token_cache() {
+    let mut cfg = Config::default_without_env();
+    cfg.groq_api_key = Some("gsk_dummy".to_string());
+    let mut session = lontar::session::SessionStore::new_draft(
+        Some("Cache Test".to_string()),
+        "groq".to_string(),
+        "llama-3.3-70b-versatile".to_string(),
+    );
+    session
+        .messages
+        .push(lontar::session::ChatMessage::user("Halo dunia, ini tes cache token."));
+
+    let mut app = TuiApp::new(session, cfg, false).unwrap();
+    let tok1 = app.cached_session_tokens();
+    let tok2 = app.cached_session_tokens();
+    assert!(tok1 > 0);
+    assert_eq!(tok1, tok2);
+
+    // Selection must work lazily from msg_render_cache even when rendered_visual_lines is empty
+    assert!(app.rendered_visual_lines.is_empty());
+    app.msg_render_cache.push(lontar::tui::state::CachedMsgRender {
+        key: 42,
+        width: 80,
+        rows: Vec::new(),
+        plain_lines: vec![
+            "Baris pertama hasil cache".to_string(),
+            "Baris kedua hasil cache".to_string(),
+        ],
+    });
+    app.selection_anchor = Some((0, 6));
+    app.selection_cursor = Some((0, 12));
+    assert_eq!(app.extract_selected_chat_text(), "pertama");
 }

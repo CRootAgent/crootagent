@@ -769,3 +769,225 @@ async fn test_agent_parallel_readonly_checkpoints_undo_and_compact() {
     assert!(compact.after_tokens < compact.before_tokens);
     assert_eq!(sess.messages[0].role, "system");
 }
+
+#[tokio::test]
+async fn test_agent_records_32k_limit_against_active_failover_model() {
+    use async_trait::async_trait;
+    use lontar::agent::Agent;
+    use lontar::provider::{LlmProvider, ProviderResponse};
+    use lontar::session::ChatMessage;
+    use lontar::tools::{ToolDefinition, ToolRegistry};
+    use std::sync::{Arc, Mutex};
+
+    struct Failover32kProvider {
+        calls: Mutex<usize>,
+        active_pair: Mutex<(String, String)>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for Failover32kProvider {
+        fn name(&self) -> &'static str { "lontar-router" }
+        fn active_provider_name(&self) -> &str { "gemini" }
+        fn model(&self) -> &str { "gemini-3.5-flash-lite" }
+        fn active_model_pair(&self) -> (String, String) {
+            self.active_pair.lock().unwrap().clone()
+        }
+        async fn chat(&self, _messages: &[ChatMessage], _tools: &[ToolDefinition]) -> anyhow::Result<ProviderResponse> {
+            let mut n = self.calls.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                // Simulate failover from primary gemini to 32k failover model hitting context overflow
+                *self.active_pair.lock().unwrap() = ("apinex".to_string(), "qwen-failover-32k".to_string());
+                anyhow::bail!("Error dari provider apinex (HTTP 400): maximum context length is 32768 tokens");
+            }
+            Ok(ProviderResponse {
+                content: Some("Pulih pada model failover.".into()),
+                reasoning: None,
+                tool_calls: None,
+                model_name: "apinex:qwen-failover-32k".into(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+                failover: None,
+            })
+        }
+    }
+
+    let prov = Arc::new(Failover32kProvider {
+        calls: Mutex::new(0),
+        active_pair: Mutex::new(("gemini".to_string(), "gemini-3.5-flash-lite".to_string())),
+    });
+    let cfg = lontar::config::Config::default_without_env();
+    let mut agent = Agent::with_options(prov, ToolRegistry::new(), cfg, true, true);
+    agent.persist_session = false;
+
+    let now = chrono::Utc::now();
+    let mut sess = lontar::session::Session {
+        id: "s-failover-32k".into(),
+        name: "Failover 32k".into(),
+        provider: "gemini".into(),
+        model: "gemini-3.5-flash-lite".into(),
+        pinned: false,
+        created_at: now,
+        updated_at: now,
+        messages: vec![ChatMessage::user("Ringkas ".repeat(1500))],
+    };
+
+    let reply = agent.step(&mut sess, "Lanjut analisis").await.unwrap();
+    assert_eq!(reply, "Pulih pada model failover.");
+    assert_eq!(
+        lontar::config::Config::learned_context_window("apinex", "qwen-failover-32k"),
+        Some(32_768)
+    );
+}
+
+#[test]
+fn test_failover_avoids_false_positives_on_numeric_ids_and_400_errors() {
+    use lontar::agent::Agent;
+    use lontar::provider::openai::OpenAiStreamAcc;
+    use lontar::router::{
+        classify_failover_reason, extract_http_status, extract_retry_after_secs,
+        is_account_exhausted_error, is_transient_rate_limit_error,
+    };
+
+    // Random numbers inside JSON payloads must NEVER trigger HTTP 401/402/429/404/500 classification
+    assert_eq!(
+        extract_http_status(r#"Error dari provider custom (HTTP 400): {"request_id":"req_9842912","tokens":40200}"#),
+        Some(400)
+    );
+    assert!(classify_failover_reason(
+        r#"Error dari provider custom (HTTP 400): {"request_id":"req_9842912","tokens":40200,"message":"Invalid tool parameter"}"#
+    )
+    .is_none());
+    assert!(!is_account_exhausted_error(
+        r#"Error dari provider custom (HTTP 400): prompt used 40200 tokens"#
+    ));
+
+    // Context / input-token size errors without literal word "context" must be handled by compaction, not quota failover
+    assert!(Agent::is_context_overflow_error(
+        "Error dari provider custom (HTTP 400): input token count (41200) exceeds the maximum number of tokens allowed (32768)"
+    ));
+    assert!(Agent::is_context_overflow_error(
+        "Error dari provider groq (HTTP 413): Request too large for model on tokens per minute (TPM): Limit 6000, Requested 14500"
+    ));
+
+    // Transient 429 vs permanent 402 account exhaustion must be distinguished clearly
+    let rl = "Error dari provider groq (HTTP 429) [retry_after=3s]: Rate limit reached for RPM";
+    assert!(is_transient_rate_limit_error(rl));
+    assert!(!is_account_exhausted_error(rl));
+    assert_eq!(extract_retry_after_secs(rl), Some(3));
+    assert_eq!(classify_failover_reason(rl), Some("rate limit sementara (RPM/TPM)"));
+
+    let bal = "Error dari provider apinex (HTTP 402): Insufficient balance on account";
+    assert!(is_account_exhausted_error(bal));
+    assert!(!is_transient_rate_limit_error(bal));
+    assert_eq!(classify_failover_reason(bal), Some("saldo/kuota habis"));
+
+    // Empty SSE delta keepalive frames must NOT advance progress_events
+    let mut acc = OpenAiStreamAcc::new("openrouter", "test-model".to_string());
+    assert_eq!(acc.progress_events(), 0);
+    acc.apply_sse_data(r#"{"choices":[{"delta":{}}]}"#, None).unwrap();
+    acc.apply_sse_data(r#"{"choices":[{"delta":{"content":""}}]}"#, None).unwrap();
+    assert_eq!(acc.progress_events(), 0);
+    acc.apply_sse_data(r#"{"choices":[{"delta":{"content":"Hi"}}]}"#, None).unwrap();
+    assert_eq!(acc.progress_events(), 1);
+}
+
+#[tokio::test]
+async fn test_router_retries_transient_429_before_failover_and_respects_auto_failover_toggle() {
+    use lontar::config::Config;
+    use lontar::provider::LlmProvider;
+    use lontar::router::LlmRouter;
+    use lontar::session::ChatMessage;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let alpha_hits = Arc::new(AtomicUsize::new(0));
+    let alpha_hits_srv = alpha_hits.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let hits = alpha_hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("\"model\":\"alpha-flaky\"") {
+                    let count = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    if count == 1 {
+                        let body = r#"{"error":{"message":"Rate limit reached, try again soon"}}"#;
+                        format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = r#"{"model":"alpha-flaky","choices":[{"message":{"role":"assistant","content":"Pulih tanpa failover!"},"finish_reason":"stop"}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                } else if req.contains("\"model\":\"alpha-always-429\"") {
+                    let body = r#"{"error":{"message":"Rate limit reached"}}"#;
+                    format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = r#"{"model":"beta-live","choices":[{"message":{"role":"assistant","content":"Beta fallback"},"finish_reason":"stop"}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let base_url = format!("http://{}", addr);
+
+    // 1. Transient single 429 recovers on primary via retry with ZERO failover
+    let mut cfg = Config::default_without_env();
+    cfg.set_custom_provider_in_memory("alpha", &base_url, Some("k1"), "alpha-flaky");
+    cfg.set_custom_provider_in_memory("beta", &base_url, Some("k2"), "beta-live");
+    let mut router = LlmRouter::new("alpha", Some("alpha-flaky"), &cfg).unwrap();
+    router.quiet = true;
+    router.retry_delay_ms = 20;
+
+    let res = router.chat(&[ChatMessage::user("hi")], &[]).await.unwrap();
+    assert_eq!(res.content.as_deref(), Some("Pulih tanpa failover!"));
+    assert!(res.failover.is_none(), "transient 429 recovered on retry must not fail over");
+    assert_eq!(alpha_hits.load(Ordering::SeqCst), 2);
+
+    // 2. When auto_failover = false, persistent 429 must return error instead of switching to beta
+    let mut cfg_strict = Config::default_without_env();
+    cfg_strict.auto_failover = false;
+    cfg_strict.set_custom_provider_in_memory("alpha", &base_url, Some("k1"), "alpha-always-429");
+    cfg_strict.set_custom_provider_in_memory("beta", &base_url, Some("k2"), "beta-live");
+    let mut router_strict = LlmRouter::new("alpha", Some("alpha-always-429"), &cfg_strict).unwrap();
+    router_strict.quiet = true;
+    router_strict.retry_delay_ms = 20;
+
+    let err = router_strict.chat(&[ChatMessage::user("hi")], &[]).await.unwrap_err();
+    assert!(err.to_string().contains("429"));
+
+    // 3. Single transient timeout/failure must NOT put primary in cooldown (next step retries primary immediately);
+    //    only 2 consecutive transient failures trigger temporary cooldown.
+    let mut reg = lontar::router::HealthRegistry::default();
+    assert_eq!(reg.record_failure("inferway2", "qwen4-35b", "koneksi timeout"), 1);
+    assert!(!reg.is_in_cooldown("inferway2", "qwen4-35b"));
+    assert_eq!(reg.record_failure("inferway2", "qwen4-35b", "koneksi timeout"), 2);
+    assert!(reg.is_in_cooldown("inferway2", "qwen4-35b"));
+    reg.record_success("inferway2", "qwen4-35b", None);
+    assert!(!reg.is_in_cooldown("inferway2", "qwen4-35b"));
+}

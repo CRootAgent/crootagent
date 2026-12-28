@@ -100,13 +100,14 @@ fn test_tool_registry() {
     assert!(!registry.is_destructive("web_fetch"));
     assert!(!registry.is_destructive("media_inspect"));
     assert!(!registry.is_destructive("repo_outline"));
+    assert!(!registry.is_destructive("document_search"));
     assert!(registry.is_destructive("media_process"));
     assert!(registry.is_destructive("media_generate"));
 
     let defs = registry.definitions();
-    assert_eq!(defs.len(), 13);
+    assert_eq!(defs.len(), 14);
     let ro_defs = registry.read_only_definitions();
-    assert_eq!(ro_defs.len(), 8);
+    assert_eq!(ro_defs.len(), 9);
 
     // PermissionMode behavior matrix
     let safe_cmd = json!({"command": "cargo test"});
@@ -640,4 +641,138 @@ done
     assert_eq!(tools[0].name(), "mcp__demo__ping");
     let out = tools[0].execute(&json!({ "msg": "hi" })).await.unwrap();
     assert!(out.contains("pong-from-mcp"));
+}
+
+#[tokio::test]
+async fn test_deep_research_pagination_and_safe_caps() {
+    use std::fs;
+    let dir = tempdir().unwrap();
+
+    // 1. read_file default 400-line cap + inverted range error (no panic)
+    let big_file = dir.path().join("big.txt");
+    let big_text: String = (1..=520).map(|i| format!("baris ke-{}\n", i)).collect();
+    fs::write(&big_file, big_text).unwrap();
+
+    let rf = ReadFileTool;
+    let first_page = rf.execute(&json!({ "path": big_file.to_str().unwrap() })).await.unwrap();
+    assert!(first_page.contains("baris 1-400 dari total 520"));
+    assert!(first_page.contains("start_line=401"));
+
+    let inv_err = rf
+        .execute(&json!({ "path": big_file.to_str().unwrap(), "start_line": 20, "end_line": 10 }))
+        .await;
+    assert!(inv_err.is_err());
+
+    // 2. list_dir keeps `.github/` visible while skipping `.git/`
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+    fs::write(dir.path().join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+    let ld = ListDirTool;
+    let ld_out = ld.execute(&json!({ "path": dir.path().to_str().unwrap(), "max_depth": 2 })).await.unwrap();
+    assert!(ld_out.contains(".github/"));
+    assert!(!ld_out.contains("📁 .git/"));
+
+    // 3. find_files pagination & explicit truncation notice
+    for i in 0..5 {
+        fs::write(dir.path().join(format!("mod_{}.rs", i)), format!("fn f_{}() {{}}\n", i)).unwrap();
+    }
+    let ff = FindFilesTool;
+    let ff_p1 = ff
+        .execute(&json!({ "path": dir.path().to_str().unwrap(), "pattern": ".rs", "max_results": 2, "offset": 0 }))
+        .await
+        .unwrap();
+    assert!(ff_p1.contains("offset=2"));
+    let ff_p2 = ff
+        .execute(&json!({ "path": dir.path().to_str().unwrap(), "pattern": ".rs", "max_results": 2, "offset": 2 }))
+        .await
+        .unwrap();
+    assert!(ff_p2.contains("offset=4"));
+
+    // 4. grep_search pagination & explicit truncation notice
+    let gs = GrepSearchTool;
+    let gs_out = gs
+        .execute(&json!({ "path": dir.path().to_str().unwrap(), "query": "fn f_", "max_results": 2, "offset": 0 }))
+        .await
+        .unwrap();
+    assert!(gs_out.contains("offset=2"));
+
+    // 5. repo_outline pagination & explicit truncation notice
+    let ro = RepoOutlineTool;
+    let ro_out = ro
+        .execute(&json!({ "path": dir.path().to_str().unwrap(), "max_files": 2, "offset": 0 }))
+        .await
+        .unwrap();
+    assert!(ro_out.contains("offset=2"));
+}
+
+#[tokio::test]
+async fn test_edit_file_whitespace_tolerance_and_closest_line_hint() {
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("sample.rs");
+    std::fs::write(
+        &file_path,
+        "fn compute(x: i32) -> i32 {\n    let base = x + 1;\n    let doubled = base * 2;\n    doubled\n}\n",
+    )
+    .unwrap();
+
+    let edit = EditFileTool;
+    // Indentation mismatch in target (0 spaces vs 4 spaces in file) should match uniquely & preserve 4-space indent
+    let res = edit
+        .execute(&json!({
+            "path": file_path.to_str().unwrap(),
+            "target": "let base = x + 1;\nlet doubled = base * 2;",
+            "replacement": "let base = x + 10;\nlet doubled = base * 3;"
+        }))
+        .await
+        .unwrap();
+    assert!(res.contains("Berhasil mengganti 1 kemunculan"));
+    let updated = std::fs::read_to_string(&file_path).unwrap();
+    assert!(
+        updated.contains("    let base = x + 10;\n    let doubled = base * 3;\n"),
+        "expected original 4-space indentation to be preserved, got:\n{}",
+        updated
+    );
+
+    // Non-matching edit should provide a closest-line hint so the model doesn't retry blindly
+    let err = edit
+        .execute(&json!({
+            "path": file_path.to_str().unwrap(),
+            "target": "let base = x + 999;\nlet unknown_line = 0;",
+            "replacement": "let z = 1;"
+        }))
+        .await
+        .unwrap_err();
+    let err_str = format!("{:#}", err);
+    assert!(
+        err_str.contains("Kemungkinan lokasi terdekat"),
+        "expected closest line hint in error, got: {}",
+        err_str
+    );
+}
+
+#[test]
+fn test_contextual_tool_pruning_and_kv_cache_tool_output_cap() {
+    let reg = ToolRegistry::new();
+    let lean = reg.definitions_for_context(true, false, false);
+    assert!(!lean.iter().any(|t| t.name == "document_search"));
+    assert!(!lean.iter().any(|t| t.name.starts_with("media_")));
+    assert!(lean.iter().any(|t| t.name == "read_file"));
+    assert!(lean.iter().any(|t| t.name == "edit_file"));
+
+    let full = reg.definitions_for_context(true, true, true);
+    assert!(full.iter().any(|t| t.name == "document_search"));
+    assert!(full.iter().any(|t| t.name == "media_inspect"));
+    assert!(full.len() > lean.len());
+
+    let huge = "abcde\n".repeat(4_000); // 24,000 chars
+    let capped = lontar::agent::Agent::cap_tool_output_for_history("run_command", huge);
+    assert!(capped.contains("dipangkas demi kecepatan & KV-cache"));
+    assert!(capped.len() < 14_000);
+
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"demo\"").unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let snap = lontar::agent::Agent::build_workspace_snapshot(dir.path()).unwrap();
+    assert!(snap.contains("src/"));
+    assert!(snap.contains("Cargo.toml"));
 }

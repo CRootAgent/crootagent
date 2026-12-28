@@ -13,6 +13,131 @@ use crate::tools::ToolDefinition;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+pub const PROVIDER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+pub const PROVIDER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+pub const PROVIDER_TTFB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+pub const PROVIDER_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
+pub const PROVIDER_STREAM_MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(240);
+
+/// Process-wide HTTP client with connection pooling, TCP keep-alive, HTTP/2, and gzip.
+/// Cloning `reqwest::Client` is an O(1) Arc clone that preserves TLS sessions & open sockets.
+pub fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
+            .read_timeout(PROVIDER_READ_TIMEOUT)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+pub fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)?;
+    if let Ok(secs) = raw.parse::<f64>() {
+        if secs.is_finite() && secs > 0.0 {
+            return Some((secs.ceil() as u64).clamp(1, 120));
+        }
+    }
+    None
+}
+
+pub fn format_provider_http_error(
+    provider_label: &str,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> String {
+    let retry_tag = parse_retry_after_header(headers)
+        .map(|s| format!(" [retry_after={}s]", s))
+        .unwrap_or_default();
+    format!(
+        "Error dari {} (HTTP {}){}: {}",
+        provider_label,
+        status.as_u16(),
+        retry_tag,
+        body
+    )
+}
+
+pub async fn read_response_text_guarded(res: reqwest::Response, provider_name: &str) -> Result<String> {
+    match tokio::time::timeout(PROVIDER_READ_TIMEOUT, res.text()).await {
+        Ok(Ok(txt)) => Ok(txt),
+        Ok(Err(e)) => Err(anyhow!(
+            "Gagal membaca respons dari provider {}: {}",
+            provider_name,
+            e.without_url()
+        )),
+        Err(_) => bail!(
+            "koneksi timeout pada provider {} (pembacaan respons melampaui {} detik)",
+            provider_name,
+            PROVIDER_READ_TIMEOUT.as_secs()
+        ),
+    }
+}
+
+pub async fn send_with_ttfb_timeout(
+    req: reqwest::RequestBuilder,
+    provider_name: &str,
+    url_context: &str,
+) -> Result<reqwest::Response> {
+    match tokio::time::timeout(PROVIDER_TTFB_TIMEOUT, req.send()).await {
+        Ok(Ok(res)) => Ok(res),
+        Ok(Err(e)) => Err(anyhow!(
+            "Gagal memanggil API provider {} di {}: {}",
+            provider_name,
+            url_context,
+            e.without_url()
+        )),
+        Err(_) => bail!(
+            "koneksi timeout pada provider {} (tidak ada respons dalam {} detik)",
+            provider_name,
+            PROVIDER_TTFB_TIMEOUT.as_secs()
+        ),
+    }
+}
+
+pub async fn next_sse_chunk_guarded(
+    res: &mut reqwest::Response,
+    provider_name: &str,
+    stream_started: tokio::time::Instant,
+    last_data_at: tokio::time::Instant,
+    idle_timeout: std::time::Duration,
+    max_duration: std::time::Duration,
+) -> Result<Option<Vec<u8>>> {
+    let now = tokio::time::Instant::now();
+    let idle_rem = idle_timeout.saturating_sub(now.saturating_duration_since(last_data_at));
+    let total_rem = max_duration.saturating_sub(now.saturating_duration_since(stream_started));
+    let wait = idle_rem.min(total_rem);
+    if wait.is_zero() {
+        bail!(
+            "koneksi timeout pada provider {} (stream diam >{}s atau melampaui batas {}s)",
+            provider_name,
+            idle_timeout.as_secs(),
+            max_duration.as_secs()
+        );
+    }
+    match tokio::time::timeout(wait, res.chunk()).await {
+        Ok(Ok(opt)) => Ok(opt.map(|b| b.to_vec())),
+        Ok(Err(e)) => Err(anyhow!(
+            "Gagal membaca stream dari provider {}: {}",
+            provider_name,
+            e.without_url()
+        )),
+        Err(_) => bail!(
+            "koneksi timeout pada provider {} (stream diam melebihi {} detik tanpa data)",
+            provider_name,
+            idle_timeout.as_secs()
+        ),
+    }
+}
+
 pub fn provider_supports_video(provider: &str) -> bool {
     matches!(Config::canonical_provider_name(provider).as_str(), "gemini" | "google")
 }
@@ -429,6 +554,9 @@ pub trait LlmProvider: Send + Sync {
         self.name()
     }
     fn model(&self) -> &str;
+    fn active_model_pair(&self) -> (String, String) {
+        (self.active_provider_name().to_string(), self.model().to_string())
+    }
     async fn chat(
         &self,
         messages: &[ChatMessage],
@@ -477,7 +605,10 @@ pub fn create_provider(
                 .groq_base_url
                 .clone()
                 .unwrap_or_else(|| "https://api.groq.com/openai/v1".to_string());
-            Ok(Arc::new(OpenAiProvider::new("groq", api_key, model, base_url)))
+            Ok(Arc::new(
+                OpenAiProvider::new("groq", api_key, model, base_url)
+                    .with_temperature(config.temperature),
+            ))
         }
         "gemini" | "google" => {
             let api_key = config
@@ -491,7 +622,10 @@ pub fn create_provider(
                 .gemini_base_url
                 .clone()
                 .unwrap_or_else(|| "https://generativelanguage.googleapis.com".to_string());
-            Ok(Arc::new(GeminiProvider::new(api_key, model, base_url)))
+            Ok(Arc::new(
+                GeminiProvider::new(api_key, model, base_url)
+                    .with_temperature(config.temperature),
+            ))
         }
         "openrouter" => {
             let api_key = config
@@ -505,7 +639,10 @@ pub fn create_provider(
                 .openrouter_base_url
                 .clone()
                 .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string());
-            Ok(Arc::new(OpenAiProvider::new("openrouter", api_key, model, base_url)))
+            Ok(Arc::new(
+                OpenAiProvider::new("openrouter", api_key, model, base_url)
+                    .with_temperature(config.temperature),
+            ))
         }
         "deepseek" => {
             let api_key = config
@@ -518,7 +655,10 @@ pub fn create_provider(
                 .deepseek_base_url
                 .clone()
                 .unwrap_or_else(|| "https://api.deepseek.com".to_string());
-            Ok(Arc::new(OpenAiProvider::new("deepseek", api_key, model, base_url)))
+            Ok(Arc::new(
+                OpenAiProvider::new("deepseek", api_key, model, base_url)
+                    .with_temperature(config.temperature),
+            ))
         }
         "github" => {
             let api_key = config
@@ -532,7 +672,10 @@ pub fn create_provider(
                 .github_base_url
                 .clone()
                 .unwrap_or_else(|| "https://models.inference.ai.azure.com".to_string());
-            Ok(Arc::new(OpenAiProvider::new("github", api_key, model, base_url)))
+            Ok(Arc::new(
+                OpenAiProvider::new("github", api_key, model, base_url)
+                    .with_temperature(config.temperature),
+            ))
         }
         "sambanova" => {
             let api_key = config
@@ -546,7 +689,10 @@ pub fn create_provider(
                 .sambanova_base_url
                 .clone()
                 .unwrap_or_else(|| "https://api.sambanova.ai/v1".to_string());
-            Ok(Arc::new(OpenAiProvider::new("sambanova", api_key, model, base_url)))
+            Ok(Arc::new(
+                OpenAiProvider::new("sambanova", api_key, model, base_url)
+                    .with_temperature(config.temperature),
+            ))
         }
         "mistral" => {
             let api_key = config
@@ -560,7 +706,10 @@ pub fn create_provider(
                 .mistral_base_url
                 .clone()
                 .unwrap_or_else(|| "https://api.mistral.ai/v1".to_string());
-            Ok(Arc::new(OpenAiProvider::new("mistral", api_key, model, base_url)))
+            Ok(Arc::new(
+                OpenAiProvider::new("mistral", api_key, model, base_url)
+                    .with_temperature(config.temperature),
+            ))
         }
         "ollama" => {
             let model = model_override
@@ -570,12 +719,10 @@ pub fn create_provider(
                 .ollama_base_url
                 .clone()
                 .unwrap_or_else(|| "http://localhost:11434/v1".to_string());
-            Ok(Arc::new(OpenAiProvider::new(
-                "ollama",
-                "ollama".to_string(),
-                model,
-                base_url,
-            )))
+            Ok(Arc::new(
+                OpenAiProvider::new("ollama", "ollama".to_string(), model, base_url)
+                    .with_temperature(config.temperature),
+            ))
         }
         "openai" => {
             let api_key = config
@@ -589,7 +736,10 @@ pub fn create_provider(
                 .openai_base_url
                 .clone()
                 .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-            Ok(Arc::new(OpenAiProvider::new("openai", api_key, model, base_url)))
+            Ok(Arc::new(
+                OpenAiProvider::new("openai", api_key, model, base_url)
+                    .with_temperature(config.temperature),
+            ))
         }
         "anthropic" | "claude" => {
             let api_key = config
@@ -603,7 +753,10 @@ pub fn create_provider(
                 .anthropic_base_url
                 .clone()
                 .unwrap_or_else(|| "https://api.anthropic.com".to_string());
-            Ok(Arc::new(AnthropicProvider::new(api_key, model, base_url)))
+            Ok(Arc::new(
+                AnthropicProvider::new(api_key, model, base_url)
+                    .with_temperature(config.temperature),
+            ))
         }
         _ => {
             if let Some(custom) = config.custom_providers.get(&p) {
@@ -616,12 +769,10 @@ pub fn create_provider(
                     .map(|m| m.to_string())
                     .unwrap_or_else(|| custom.model.clone());
                 let interned_name = intern_provider_name(&custom.name);
-                Ok(Arc::new(OpenAiProvider::new(
-                    interned_name,
-                    api_key,
-                    model,
-                    custom.base_url.clone(),
-                )))
+                Ok(Arc::new(
+                    OpenAiProvider::new(interned_name, api_key, model, custom.base_url.clone())
+                        .with_temperature(config.temperature),
+                ))
             } else {
                 Err(anyhow!(
                     "Provider '{}' tidak dikenal. Provider gratis: groq, gemini, openrouter, deepseek, github, sambanova, mistral, ollama. Komersial: openai, anthropic, atau provider kustom.",
@@ -660,9 +811,7 @@ pub async fn fetch_remote_models(
     base_url: Option<&str>,
     api_key: Option<&str>,
 ) -> Result<Vec<String>> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?;
+    let client = shared_http_client();
 
     let p = provider_name.to_lowercase();
     if p == "gemini" || p == "google" {
@@ -670,6 +819,7 @@ pub async fn fetch_remote_models(
         let url = "https://generativelanguage.googleapis.com/v1beta/models";
         let res = client
             .get(url)
+            .timeout(std::time::Duration::from_secs(10))
             .header("x-goog-api-key", key)
             .send()
             .await
@@ -714,7 +864,7 @@ pub async fn fetch_remote_models(
     };
 
     let build_auth_req = |raw_bearer: bool| {
-        let mut req = client.get(&url);
+        let mut req = client.get(&url).timeout(std::time::Duration::from_secs(10));
         if let Some(key) = api_key {
             if !key.is_empty() && key != "anonymous" && key != "ollama" {
                 let header_val = if raw_bearer {
@@ -769,4 +919,271 @@ pub async fn fetch_remote_models(
 
     let json_val: serde_json::Value = serde_json::from_str(&body_txt)?;
     Ok(parse_remote_models_json(&json_val))
+}
+
+static ACTIVE_REASONING_EFFORT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Set active reasoning effort for outgoing provider requests (0=off, 1=low, 2=medium, 3=high).
+pub fn set_active_reasoning_effort(effort: Option<&str>) {
+    let code = match effort.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("low") => 1,
+        Some("medium") => 2,
+        Some("high") => 3,
+        _ => 0,
+    };
+    ACTIVE_REASONING_EFFORT.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn active_reasoning_effort() -> Option<&'static str> {
+    match ACTIVE_REASONING_EFFORT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some("low"),
+        2 => Some("medium"),
+        3 => Some("high"),
+        _ => None,
+    }
+}
+
+fn effort_to_budget(effort: &str) -> Option<u64> {
+    match effort {
+        "low" => Some(1024),
+        "medium" => Some(4096),
+        "high" => Some(8192),
+        _ => None,
+    }
+}
+
+/// Apply `reasoning_effort` only for OpenAI-compatible reasoning models to avoid HTTP 400.
+pub fn apply_openai_reasoning_effort(
+    body: &mut serde_json::Value,
+    provider_name: &str,
+    model: &str,
+    effort: Option<&str>,
+) {
+    let Some(eff) = effort else { return };
+    if !matches!(eff, "low" | "medium" | "high") {
+        return;
+    }
+    let m = model.to_ascii_lowercase();
+    let supports = match provider_name {
+        "openai" => {
+            m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.starts_with("gpt-5")
+        }
+        "openrouter" => m.contains("o1") || m.contains("o3") || m.contains("r1") || m.contains("reason"),
+        _ => false,
+    };
+    if supports {
+        body["reasoning_effort"] = serde_json::json!(eff);
+    }
+}
+
+/// Apply `thinkingConfig.thinkingBudget` for thinking-capable Gemini 2.5+/3.x models.
+pub fn apply_gemini_reasoning_effort(
+    body: &mut serde_json::Value,
+    model: &str,
+    effort: Option<&str>,
+) {
+    let Some(eff) = effort else { return };
+    let Some(budget) = effort_to_budget(eff) else { return };
+    let m = model.to_ascii_lowercase();
+    if m.contains("2.5") || m.contains("3.") || m.contains("thinking") {
+        let gen = body
+            .as_object_mut()
+            .unwrap()
+            .entry("generationConfig")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(obj) = gen.as_object_mut() {
+            obj.insert(
+                "thinkingConfig".to_string(),
+                serde_json::json!({ "thinkingBudget": budget }),
+            );
+        }
+    }
+}
+
+/// Apply `thinking.budget_tokens` for thinking-capable Claude 3.7+/4.x models.
+pub fn apply_anthropic_reasoning_effort(
+    body: &mut serde_json::Value,
+    model: &str,
+    effort: Option<&str>,
+) {
+    let Some(eff) = effort else { return };
+    let Some(budget) = effort_to_budget(eff) else { return };
+    let m = model.to_ascii_lowercase();
+    if m.contains("3-7") || m.contains("3.7") || m.contains("sonnet-4") || m.contains("opus-4") {
+        body["thinking"] = serde_json::json!({
+            "type": "enabled",
+            "budget_tokens": budget
+        });
+        // Anthropic requires max_tokens strictly greater than thinking.budget_tokens
+        let cur_max = body.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let min_required = budget.saturating_add(8192);
+        if cur_max < min_required {
+            body["max_tokens"] = serde_json::json!(min_required);
+        }
+    }
+}
+
+fn round_temp(val: f32, max_val: f32) -> Option<f64> {
+    if !val.is_finite() {
+        return None;
+    }
+    let clamped = val.clamp(0.0, max_val) as f64;
+    Some((clamped * 1000.0).round() / 1000.0)
+}
+
+/// Apply `temperature` to OpenAI-compatible payloads, skipping OpenAI reasoning models that reject it.
+pub fn apply_openai_temperature(
+    body: &mut serde_json::Value,
+    provider_name: &str,
+    model: &str,
+    temperature: Option<f32>,
+) {
+    let Some(t) = temperature.and_then(|v| round_temp(v, 2.0)) else { return };
+    if body.get("reasoning_effort").is_some() {
+        return;
+    }
+    let m = model.to_ascii_lowercase();
+    if provider_name == "openai" && (m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4")) {
+        return;
+    }
+    body["temperature"] = serde_json::json!(t);
+}
+
+/// Apply `temperature` (clamped 0.0..=1.0) to Anthropic payloads when extended thinking is not enabled.
+pub fn apply_anthropic_temperature(body: &mut serde_json::Value, temperature: Option<f32>) {
+    let Some(t) = temperature.and_then(|v| round_temp(v, 1.0)) else { return };
+    if body.get("thinking").is_some() {
+        return;
+    }
+    body["temperature"] = serde_json::json!(t);
+}
+
+/// Apply `generationConfig.temperature` (clamped 0.0..=2.0) to Gemini payloads.
+pub fn apply_gemini_temperature(body: &mut serde_json::Value, temperature: Option<f32>) {
+    let Some(t) = temperature.and_then(|v| round_temp(v, 2.0)) else { return };
+    let gen = body
+        .as_object_mut()
+        .unwrap()
+        .entry("generationConfig")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(obj) = gen.as_object_mut() {
+        obj.insert("temperature".to_string(), serde_json::json!(t));
+    }
+}
+
+#[cfg(test)]
+mod reasoning_effort_tests {
+    use super::*;
+
+    #[test]
+    fn maps_reasoning_effort_only_on_supported_models() {
+        let mut openai_o3 = serde_json::json!({ "model": "o3-mini" });
+        apply_openai_reasoning_effort(&mut openai_o3, "openai", "o3-mini", Some("high"));
+        assert_eq!(openai_o3["reasoning_effort"], "high");
+
+        let mut openai_4o = serde_json::json!({ "model": "gpt-4o-mini" });
+        apply_openai_reasoning_effort(&mut openai_4o, "openai", "gpt-4o-mini", Some("high"));
+        assert!(openai_4o.get("reasoning_effort").is_none());
+
+        let mut gem = serde_json::json!({ "contents": [] });
+        apply_gemini_reasoning_effort(&mut gem, "gemini-2.5-flash", Some("medium"));
+        assert_eq!(gem["generationConfig"]["thinkingConfig"]["thinkingBudget"], 4096);
+
+        let mut ant = serde_json::json!({ "model": "claude-3-7-sonnet", "max_tokens": 8192 });
+        apply_anthropic_reasoning_effort(&mut ant, "claude-3-7-sonnet", Some("high"));
+        assert_eq!(ant["thinking"]["budget_tokens"], 8192);
+        assert!(ant["max_tokens"].as_u64().unwrap() > ant["thinking"]["budget_tokens"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn maps_temperature_with_provider_guardrails() {
+        let mut oai = serde_json::json!({ "model": "gpt-4o-mini" });
+        apply_openai_temperature(&mut oai, "openai", "gpt-4o-mini", Some(0.4));
+        assert_eq!(oai["temperature"], 0.4);
+
+        let mut oai_reason = serde_json::json!({ "model": "o3-mini", "reasoning_effort": "high" });
+        apply_openai_temperature(&mut oai_reason, "openai", "o3-mini", Some(0.4));
+        assert!(oai_reason.get("temperature").is_none());
+
+        let mut ant_plain = serde_json::json!({ "model": "claude-3-5-sonnet-20241022" });
+        apply_anthropic_temperature(&mut ant_plain, Some(1.6));
+        assert_eq!(ant_plain["temperature"], 1.0);
+
+        let mut ant_think = serde_json::json!({ "model": "claude-3-7-sonnet", "thinking": { "type": "enabled", "budget_tokens": 4096 } });
+        apply_anthropic_temperature(&mut ant_think, Some(0.5));
+        assert!(ant_think.get("temperature").is_none());
+
+        let mut gem = serde_json::json!({ "contents": [] });
+        apply_gemini_reasoning_effort(&mut gem, "gemini-3.5-flash-lite", Some("low"));
+        apply_gemini_temperature(&mut gem, Some(0.7));
+        assert_eq!(gem["generationConfig"]["temperature"], 0.7);
+        assert_eq!(gem["generationConfig"]["thinkingConfig"]["thinkingBudget"], 1024);
+    }
+
+    #[tokio::test]
+    async fn aborts_keepalive_only_sse_stream_without_hanging() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let ping = ": OPENROUTER PROCESSING\n\n";
+                let frame = format!("{:x}\r\n{}\r\n", ping.len(), ping);
+                for _ in 0..20 {
+                    if sock.write_all(frame.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                }
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let mut res = client
+            .get(format!("http://{}", addr))
+            .send()
+            .await
+            .unwrap();
+        let mut reader = SseLineReader::default();
+        let started = tokio::time::Instant::now();
+        let mut last_data_at = started;
+        let idle = std::time::Duration::from_millis(160);
+        let max_dur = std::time::Duration::from_secs(5);
+        let mut got_err: Option<String> = None;
+
+        loop {
+            match next_sse_chunk_guarded(&mut res, "openrouter", started, last_data_at, idle, max_dur).await {
+                Ok(Some(chunk)) => {
+                    for line in reader.push_bytes(&chunk) {
+                        if let Some(data) = line.strip_prefix("data:") {
+                            if !data.trim().is_empty() {
+                                last_data_at = tokio::time::Instant::now();
+                            }
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    got_err = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        server.abort();
+
+        let err_msg = got_err.expect("keepalive-only SSE stream must time out cleanly");
+        assert!(err_msg.contains("koneksi timeout"), "unexpected error: {}", err_msg);
+        assert_eq!(
+            crate::router::classify_failover_reason(&err_msg),
+            Some("koneksi timeout")
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
 }

@@ -53,14 +53,23 @@ fn read_piped_stdin() -> Option<String> {
     if std::io::stdin().is_terminal() {
         return None;
     }
-    const MAX_STDIN_BYTES: u64 = 256 * 1024;
-    let mut buf = String::new();
+    const MAX_STDIN_BYTES: usize = 1024 * 1024;
+    let mut raw = Vec::new();
     let stdin = std::io::stdin();
-    let mut limited = stdin.lock().take(MAX_STDIN_BYTES);
-    if limited.read_to_string(&mut buf).is_err() {
+    let mut limited = stdin.lock().take((MAX_STDIN_BYTES + 1) as u64);
+    if limited.read_to_end(&mut raw).is_err() || raw.is_empty() {
         return None;
     }
-    let trimmed = buf.trim();
+    let truncated = raw.len() > MAX_STDIN_BYTES;
+    if truncated {
+        raw.truncate(MAX_STDIN_BYTES);
+    }
+    // Trim cleanly at UTF-8 boundary instead of discarding all input
+    let mut decoded = String::from_utf8_lossy(&raw).into_owned();
+    if truncated {
+        decoded.push_str("\n...[input stdin dipotong pada 1 MiB]");
+    }
+    let trimmed = decoded.trim();
     if trimmed.is_empty() {
         None
     } else {
@@ -115,6 +124,152 @@ async fn main() -> Result<()> {
         Some(Commands::Doctor) => {
             commands::doctor::handle_doctor_command(&config)?;
             return Ok(());
+        }
+        Some(Commands::Qr) => {
+            let mut persisted = Config::load_persisted().unwrap_or_else(|_| Config::default_without_env());
+            commands::config::handle_config_command(
+                Some(lontar::cli::ConfigCommands::Export {
+                    out: None,
+                    pin: None,
+                    copy: true,
+                    qr: true,
+                    active: false,
+                    open: true,
+                }),
+                &mut persisted,
+            )?;
+            return Ok(());
+        }
+        Some(Commands::Usage) => {
+            let db = lontar::db::Database::open_default()?;
+            let rows = db.get_token_usage_summary()?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else if rows.is_empty() {
+                println!("Belum ada catatan pemakaian token lokal di lontar.db.");
+            } else {
+                println!("Pemakaian Token Lokal (Lontar CLI):");
+                println!("{:<14} {:<32} {:>6} {:>10} {:>10} {:>10}", "Provider", "Model", "Req", "Prompt", "Output", "Total");
+                println!("{}", "-".repeat(86));
+                let (mut sum_req, mut sum_p, mut sum_c, mut sum_t) = (0i64, 0i64, 0i64, 0i64);
+                for r in &rows {
+                    println!(
+                        "{:<14} {:<32} {:>6} {:>10} {:>10} {:>10}",
+                        r.provider, r.model, r.requests, r.prompt_tokens, r.completion_tokens, r.total_tokens
+                    );
+                    sum_req += r.requests;
+                    sum_p += r.prompt_tokens;
+                    sum_c += r.completion_tokens;
+                    sum_t += r.total_tokens;
+                }
+                println!("{}", "-".repeat(86));
+                println!("{:<14} {:<32} {:>6} {:>10} {:>10} {:>10}", "TOTAL", "", sum_req, sum_p, sum_c, sum_t);
+            }
+            return Ok(());
+        }
+        Some(Commands::Serve(args)) => {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let token = args
+                .token
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let addr = format!("127.0.0.1:{}", args.port);
+            let listener = tokio::net::TcpListener::bind(&addr).await?;
+            println!("Lontar local bridge aktif di http://{}", addr);
+            println!("Bearer Token: {}", token);
+            println!("Endpoint: /health | /api/usage | /api/config/public");
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                let expected = format!("Bearer {}", token);
+                let cfg_snap = config.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = match tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        stream.read(&mut buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(n)) => n,
+                        _ => return,
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
+                    let ct_eq = |a: &[u8], b: &[u8]| -> bool {
+                        if a.len() != b.len() {
+                            return false;
+                        }
+                        a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+                    };
+                    let auth_ok = req.lines().any(|l| {
+                        l.len() >= 14
+                            && l[..14].eq_ignore_ascii_case("authorization:")
+                            && ct_eq(l[14..].trim().as_bytes(), expected.as_bytes())
+                    });
+                    let req_origin = req.lines().find_map(|l| {
+                        if l.len() >= 7 && l[..7].eq_ignore_ascii_case("origin:") {
+                            Some(l[7..].trim())
+                        } else {
+                            None
+                        }
+                    });
+                    let allowed_origin = req_origin.filter(|o| {
+                        o.starts_with("http://localhost:")
+                            || *o == "http://localhost"
+                            || o.starts_with("http://127.0.0.1:")
+                            || *o == "http://127.0.0.1"
+                            || *o == "https://crootagent.github.io"
+                            || *o == "https://lontar.github.io"
+                    });
+                    let cors_header = match allowed_origin {
+                        Some(o) => format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"),
+                        None => String::new(),
+                    };
+
+                    let (status, body) = if method == "OPTIONS" {
+                        ("204 No Content", String::new())
+                    } else if path == "/health" {
+                        (
+                            "200 OK",
+                            serde_json::json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }).to_string(),
+                        )
+                    } else if !auth_ok {
+                        ("401 Unauthorized", serde_json::json!({ "error": "Unauthorized" }).to_string())
+                    } else if path == "/api/usage" {
+                        let data = lontar::db::Database::open_default()
+                            .and_then(|db| db.get_token_usage_summary())
+                            .unwrap_or_default();
+                        ("200 OK", serde_json::to_string(&data).unwrap_or_else(|_| "[]".to_string()))
+                    } else if path == "/api/config/public" {
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "default_provider": cfg_snap.default_provider,
+                                "reasoning_effort": cfg_snap.normalized_reasoning_effort().unwrap_or("off"),
+                                "orchestrator_enabled": cfg_snap.orchestrator_enabled
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", serde_json::json!({ "error": "Not found" }).to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{cors_header}Access-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
         }
         Some(Commands::Update(args)) => {
             commands::doctor::handle_update_command(args.check).await?;

@@ -22,10 +22,38 @@ fn file_matches_glob(path: &Path, file_pattern: Option<&str>) -> bool {
     glob_matches(&pat_lower, &name_lower) || glob_matches(&pat_lower, &path_lower)
 }
 
+fn contains_ascii_ci(haystack: &str, needle_lower_bytes: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower_bytes.len();
+    if n == 0 {
+        return true;
+    }
+    if n > h.len() {
+        return false;
+    }
+    let first = needle_lower_bytes[0];
+    let first_upper = first.to_ascii_uppercase();
+    for i in 0..=(h.len() - n) {
+        let b = h[i];
+        if b == first || b == first_upper {
+            if h[i..i + n]
+                .iter()
+                .zip(needle_lower_bytes.iter())
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_path(
     path: &Path,
     query: &str,
+    q_lower: &str,
+    ascii_query: bool,
     case_sensitive: bool,
     file_pattern: Option<&str>,
     context_lines: usize,
@@ -55,6 +83,8 @@ fn search_path(
             search_path(
                 &entry,
                 query,
+                q_lower,
+                ascii_query,
                 case_sensitive,
                 file_pattern,
                 context_lines,
@@ -74,24 +104,39 @@ fn search_path(
         return;
     }
 
+    // Check size before reading into RAM so large binaries/datasets are skipped in O(1)
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() > 2_000_000 {
+        return;
+    }
+
     let Ok(bytes) = fs::read(path) else {
         return;
     };
-    if bytes.len() > 1_500_000 || bytes.iter().take(512).any(|&b| b == 0) {
+    if bytes.iter().take(512).any(|&b| b == 0) {
         return;
     }
     let text = String::from_utf8_lossy(&bytes);
-    let q_lower = query.to_lowercase();
+    let q_lower_bytes = q_lower.as_bytes();
     let all_lines: Vec<&str> = text.lines().collect();
 
     for (idx, line) in all_lines.iter().enumerate() {
         let matched = if case_sensitive {
             line.contains(query)
+        } else if ascii_query {
+            contains_ascii_ci(line, q_lower_bytes)
         } else {
-            line.to_lowercase().contains(&q_lower)
+            line.to_lowercase().contains(q_lower)
         };
         if matched {
-            let trimmed: String = line.trim().chars().take(180).collect();
+            let trimmed_raw = line.trim();
+            let trimmed = if trimmed_raw.chars().count() > 400 {
+                format!("{}...", trimmed_raw.chars().take(400).collect::<String>())
+            } else {
+                trimmed_raw.to_string()
+            };
             if context_lines == 0 {
                 hits.push(format!("{}:{}: {}", path.display(), idx + 1, trimmed));
             } else {
@@ -100,7 +145,12 @@ fn search_path(
                 let mut block = Vec::new();
                 for (ci, ctx_line) in all_lines.iter().enumerate().take(end).skip(start) {
                     let marker = if ci == idx { ">" } else { " " };
-                    let c_trim: String = ctx_line.trim().chars().take(180).collect();
+                    let cr = ctx_line.trim();
+                    let c_trim = if cr.chars().count() > 400 {
+                        format!("{}...", cr.chars().take(400).collect::<String>())
+                    } else {
+                        cr.to_string()
+                    };
                     block.push(format!("{}:{}:{} {}", path.display(), ci + 1, marker, c_trim));
                 }
                 hits.push(block.join("\n"));
@@ -152,7 +202,11 @@ impl Tool for GrepSearchTool {
                 },
                 "max_results": {
                     "type": "integer",
-                    "description": "Maksimum hasil (opsional, default: 40)"
+                    "description": "Maksimum hasil per halaman (opsional, default: 60, maks: 250)"
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Lewati N hasil pertama untuk pagination (opsional, default: 0)"
                 }
             },
             "required": ["query"]
@@ -183,36 +237,62 @@ impl Tool for GrepSearchTool {
         let max_results = args
             .get("max_results")
             .and_then(|v| v.as_u64())
-            .unwrap_or(40)
-            .clamp(1, 200) as usize;
+            .unwrap_or(60)
+            .clamp(1, 250) as usize;
+        let offset = args
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
 
-        let root = Path::new(root_str);
-        if !root.exists() {
-            anyhow::bail!("Path '{}' tidak ditemukan", root_str);
-        }
+        let root_owned = root_str.to_string();
+        let query_owned = query.to_string();
+        let file_pattern_owned = file_pattern.map(|s| s.to_string());
+        let fetch_limit = offset.saturating_add(max_results).saturating_add(1).min(5_000);
 
-        let mut gitignore = GitignoreMatcher::from_root(root);
-        let mut hits = Vec::new();
-        search_path(
-            root,
-            query,
-            case_sensitive,
-            file_pattern,
-            context_lines,
-            respect_gitignore,
-            &mut gitignore,
-            max_results,
-            &mut hits,
-        );
+        let all_hits = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+            let root = Path::new(&root_owned);
+            if !root.exists() {
+                anyhow::bail!("Path '{}' tidak ditemukan", root_owned);
+            }
+            let q_lower = query_owned.to_lowercase();
+            let ascii_query = query_owned.is_ascii();
+            let mut gitignore = GitignoreMatcher::from_root(root);
+            let mut hits = Vec::new();
+            search_path(
+                root,
+                &query_owned,
+                &q_lower,
+                ascii_query,
+                case_sensitive,
+                file_pattern_owned.as_deref(),
+                context_lines,
+                respect_gitignore,
+                &mut gitignore,
+                fetch_limit,
+                &mut hits,
+            );
+            Ok(hits)
+        })
+        .await??;
+        let has_more = all_hits.len() > offset.saturating_add(max_results);
+        let hits: Vec<String> = all_hits.into_iter().skip(offset).take(max_results).collect();
         if hits.is_empty() {
-            Ok(format!("Tidak ada kecocokan untuk '{}' di '{}'.", query, root_str))
+            Ok(format!("Tidak ada kecocokan untuk '{}' di '{}' (offset {}).", query, root_str, offset))
         } else {
-            Ok(format!(
-                "Ditemukan {} kecocokan untuk '{}':\n{}",
+            let mut out = format!(
+                "Ditemukan {} kecocokan untuk '{}' (offset {}):\n{}",
                 hits.len(),
                 query,
+                offset,
                 hits.join("\n")
-            ))
+            );
+            if has_more {
+                out.push_str(&format!(
+                    "\n... [Terpotong: masih ada kecocokan lain — lanjutkan dengan offset={}]",
+                    offset + hits.len()
+                ));
+            }
+            Ok(out)
         }
     }
 }

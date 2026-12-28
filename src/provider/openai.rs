@@ -141,6 +141,7 @@ pub struct OpenAiStreamAcc {
     tool_calls: BTreeMap<usize, PartialToolCall>,
     finish_reason: Option<String>,
     usage: Option<TokenUsage>,
+    progress_events: usize,
 }
 
 impl OpenAiStreamAcc {
@@ -154,7 +155,12 @@ impl OpenAiStreamAcc {
             tool_calls: BTreeMap::new(),
             finish_reason: None,
             usage: None,
+            progress_events: 0,
         }
+    }
+
+    pub fn progress_events(&self) -> usize {
+        self.progress_events
     }
 
     pub fn apply_sse_data(
@@ -169,8 +175,10 @@ impl OpenAiStreamAcc {
         if trimmed == "[DONE]" {
             return Ok(true);
         }
-        let val: Value = serde_json::from_str(trimmed)
-            .with_context(|| format!("Gagal parse frame SSE OpenAI: {}", trimmed))?;
+        let val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => return Ok(false), // Ignore non-JSON keepalive SSE frames
+        };
 
         if let Some(err) = val.get("error") {
             anyhow::bail!("Stream error dari {}: {}", self.provider_name, err);
@@ -199,6 +207,7 @@ impl OpenAiStreamAcc {
             if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
                 if !fr.is_empty() {
                     self.finish_reason = Some(fr.to_string());
+                    self.progress_events += 1;
                 }
             }
             if let Some(delta) = choice.get("delta") {
@@ -208,6 +217,7 @@ impl OpenAiStreamAcc {
                     .and_then(|v| v.as_str())
                 {
                     if !r.is_empty() {
+                        self.progress_events += 1;
                         self.explicit_reasoning.push_str(r);
                         if let Some(cb) = on_delta {
                             cb(StreamDelta::Reasoning(r.to_string()));
@@ -215,6 +225,9 @@ impl OpenAiStreamAcc {
                     }
                 }
                 if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
+                    if !c.is_empty() {
+                        self.progress_events += 1;
+                    }
                     self.think_filter.push_chunk(c, on_delta);
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
@@ -224,13 +237,20 @@ impl OpenAiStreamAcc {
                         if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                             if !id.is_empty() {
                                 entry.id = id.to_string();
+                                self.progress_events += 1;
                             }
                         }
                         if let Some(func) = tc.get("function") {
                             if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                                if !name.is_empty() {
+                                    self.progress_events += 1;
+                                }
                                 entry.name.push_str(name);
                             }
                             if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                                if !args.is_empty() {
+                                    self.progress_events += 1;
+                                }
                                 entry.arguments.push_str(args);
                             }
                         }
@@ -400,6 +420,7 @@ pub struct OpenAiProvider {
     api_key: String,
     model: String,
     base_url: String,
+    temperature: Option<f32>,
     client: Client,
 }
 
@@ -410,8 +431,14 @@ impl OpenAiProvider {
             api_key,
             model,
             base_url,
-            client: Client::builder().build().unwrap_or_default(),
+            temperature: None,
+            client: super::shared_http_client().clone(),
         }
+    }
+
+    pub fn with_temperature(mut self, temperature: Option<f32>) -> Self {
+        self.temperature = temperature;
+        self
     }
 
     fn build_request_body(&self, messages: &[ChatMessage], tools: &[ToolDefinition], stream: bool) -> Value {
@@ -443,6 +470,13 @@ impl OpenAiProvider {
             body["tools"] = json!(tools_json);
             body["tool_choice"] = json!("auto");
         }
+        super::apply_openai_reasoning_effort(
+            &mut body,
+            self.name,
+            &self.model,
+            super::active_reasoning_effort(),
+        );
+        super::apply_openai_temperature(&mut body, self.name, &self.model, self.temperature);
         body
     }
 
@@ -477,21 +511,26 @@ impl LlmProvider for OpenAiProvider {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let body = self.build_request_body(messages, tools, false);
 
-        let res = self
-            .send_authorized(&url, &body)
-            .send()
-            .await
-            .with_context(|| format!("Gagal memanggil API provider {} di {}", self.name, url))?;
+        let res = super::send_with_ttfb_timeout(
+            self.send_authorized(&url, &body),
+            self.name,
+            &url,
+        )
+        .await?;
 
         let status = res.status();
-        let res_text = res.text().await.unwrap_or_default();
+        let headers = res.headers().clone();
+        let res_text = super::read_response_text_guarded(res, self.name).await?;
 
         if !status.is_success() {
             anyhow::bail!(
-                "Error dari provider {} (HTTP {}): {}",
-                self.name,
-                status,
-                res_text
+                "{}",
+                super::format_provider_http_error(
+                    &format!("provider {}", self.name),
+                    status,
+                    &headers,
+                    &res_text
+                )
             );
         }
 
@@ -508,11 +547,12 @@ impl LlmProvider for OpenAiProvider {
     ) -> Result<ProviderResponse> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let mut body = self.build_request_body(messages, tools, true);
-        let mut res = self
-            .send_authorized(&url, &body)
-            .send()
-            .await
-            .with_context(|| format!("Gagal memanggil API provider {} di {}", self.name, url))?;
+        let mut res = super::send_with_ttfb_timeout(
+            self.send_authorized(&url, &body),
+            self.name,
+            &url,
+        )
+        .await?;
 
         if res.status().as_u16() == 400 && body.get("stream_options").is_some() {
             let err_text = res.text().await.unwrap_or_default();
@@ -520,11 +560,12 @@ impl LlmProvider for OpenAiProvider {
                 if let Some(obj) = body.as_object_mut() {
                     obj.remove("stream_options");
                 }
-                res = self
-                    .send_authorized(&url, &body)
-                    .send()
-                    .await
-                    .with_context(|| format!("Gagal memanggil API provider {} di {}", self.name, url))?;
+                res = super::send_with_ttfb_timeout(
+                    self.send_authorized(&url, &body),
+                    self.name,
+                    &url,
+                )
+                .await?;
             } else {
                 anyhow::bail!("Error dari provider {} (HTTP 400): {}", self.name, err_text);
             }
@@ -532,12 +573,16 @@ impl LlmProvider for OpenAiProvider {
 
         let status = res.status();
         if !status.is_success() {
+            let headers = res.headers().clone();
             let res_text = res.text().await.unwrap_or_default();
             anyhow::bail!(
-                "Error dari provider {} (HTTP {}): {}",
-                self.name,
-                status,
-                res_text
+                "{}",
+                super::format_provider_http_error(
+                    &format!("provider {}", self.name),
+                    status,
+                    &headers,
+                    &res_text
+                )
             );
         }
 
@@ -549,7 +594,7 @@ impl LlmProvider for OpenAiProvider {
             .unwrap_or(false);
 
         if !is_sse {
-            let res_text = res.text().await.unwrap_or_default();
+            let res_text = super::read_response_text_guarded(res, self.name).await?;
             if let Ok(res_json) = serde_json::from_str::<Value>(&res_text) {
                 let resp = parse_openai_json_response(self.name, &self.model, &res_json)?;
                 if let Some(cb) = on_delta {
@@ -577,12 +622,28 @@ impl LlmProvider for OpenAiProvider {
         let mut reader = SseLineReader::default();
         let mut acc = OpenAiStreamAcc::new(self.name, self.model.clone());
         let mut done = false;
-        while let Some(chunk) = res.chunk().await? {
+        let stream_started = tokio::time::Instant::now();
+        let mut last_data_at = stream_started;
+        while let Some(chunk) = super::next_sse_chunk_guarded(
+            &mut res,
+            self.name,
+            stream_started,
+            last_data_at,
+            super::PROVIDER_STREAM_IDLE_TIMEOUT,
+            super::PROVIDER_STREAM_MAX_DURATION,
+        )
+        .await?
+        {
             for line in reader.push_bytes(&chunk) {
                 if let Some(data) = line.strip_prefix("data:") {
+                    let prev_progress = acc.progress_events();
                     if acc.apply_sse_data(data, on_delta)? {
+                        last_data_at = tokio::time::Instant::now();
                         done = true;
                         break;
+                    }
+                    if acc.progress_events() > prev_progress {
+                        last_data_at = tokio::time::Instant::now();
                     }
                 }
             }

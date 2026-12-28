@@ -58,7 +58,7 @@ pub fn handle_context_command(action: &ContextCommands, cli: &Cli, config: &Conf
             let assets = db.list_media_assets(&session.id).unwrap_or_default();
             if docs.is_empty() && assets.is_empty() {
                 println!("{}", "Belum ada dokumen atau media yang di-ingest pada sesi aktif ini.".yellow());
-                println!("Gunakan: lontar context add <file.pdf|file.md|gambar.png|video.mp4>");
+                println!("Gunakan: lontar context add <file.pdf|docx|pptx|xlsx|epub|zip|md|gambar|video>");
                 return Ok(());
             }
             if !docs.is_empty() {

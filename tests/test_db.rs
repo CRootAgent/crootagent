@@ -206,3 +206,79 @@ fn test_ensure_session_same_basename_ingest_and_empty_delete_guard() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].file_path, file_b.to_str().unwrap());
 }
+
+#[test]
+fn test_token_usage_logs_aggregation() {
+    let db = Database::open_in_memory().expect("open memory db");
+    db.record_token_usage("s1", "groq", "llama-3.3-70b", 120, 80, 200, "2026-12-21T10:00:00Z")
+        .expect("record 1");
+    db.record_token_usage("s2", "groq", "llama-3.3-70b", 50, 50, 100, "2026-12-21T10:05:00Z")
+        .expect("record 2");
+    db.record_token_usage("s2", "gemini", "gemini-2.5-flash", 300, 150, 450, "2026-12-21T10:10:00Z")
+        .expect("record 3");
+
+    let summary = db.get_token_usage_summary().expect("summary");
+    assert_eq!(summary.len(), 2);
+    assert_eq!(summary[0].provider, "gemini");
+    assert_eq!(summary[0].requests, 1);
+    assert_eq!(summary[0].total_tokens, 450);
+    assert_eq!(summary[1].provider, "groq");
+    assert_eq!(summary[1].requests, 2);
+    assert_eq!(summary[1].prompt_tokens, 170);
+    assert_eq!(summary[1].completion_tokens, 130);
+    assert_eq!(summary[1].total_tokens, 300);
+}
+
+#[test]
+fn test_schema_v2_messages_and_fts5_search() {
+    let db = Database::open_in_memory().expect("open memory db");
+    assert_eq!(db.schema_version().expect("version"), 2);
+
+    let sess = DbSession {
+        id: "sess-fts".to_string(),
+        name: "FTS Session".to_string(),
+        created_at: "2026-12-21T12:00:00Z".to_string(),
+        updated_at: "2026-12-21T12:00:00Z".to_string(),
+        provider: "groq".to_string(),
+        model: "llama-3.3-70b".to_string(),
+        total_tokens: 0,
+    };
+    db.ensure_session(&sess).expect("session");
+    db.append_message(&sess.id, "user", "Halo Lontar", "groq:llama", "chat", "2026-12-21T12:00:01Z")
+        .expect("append user msg");
+    let msgs = db.list_messages(&sess.id).expect("list msgs");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].role, "user");
+    assert_eq!(msgs[0].content, "Halo Lontar");
+
+    let doc = DbDocument {
+        id: "doc-fts".to_string(),
+        session_id: sess.id.clone(),
+        file_path: "/docs/panduan.md".to_string(),
+        file_type: "md".to_string(),
+        file_size: 120,
+        file_hash: "abc".to_string(),
+        chunk_count: 2,
+        created_at: "2026-12-21T12:00:02Z".to_string(),
+    };
+    let chunks = vec![
+        DbChunk {
+            id: 0,
+            document_id: doc.id.clone(),
+            chunk_index: 0,
+            content: "Arsitektur kriptografi PBKDF2 dan AES-256-GCM untuk sinkronisasi QR".to_string(),
+            token_estimate: 10,
+        },
+        DbChunk {
+            id: 0,
+            document_id: doc.id.clone(),
+            chunk_index: 1,
+            content: "Pengujian unit otomatis dengan Gradle JUnit dan Node test runner".to_string(),
+            token_estimate: 10,
+        },
+    ];
+    db.insert_document(&doc, &chunks).expect("insert doc");
+    let hits = db.search_chunks_fts(&sess.id, "kriptografi sinkronisasi", 2).expect("fts search");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].3.contains("AES-256-GCM"));
+}

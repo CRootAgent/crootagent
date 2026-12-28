@@ -7,6 +7,22 @@ pub fn format_api_error(raw: &str) -> String {
         rest.split_whitespace()
             .next()
             .map(|p| p.trim_end_matches(':').to_string())
+    } else if let Some(rest) = raw.strip_prefix("Error dari provider ") {
+        rest.split_whitespace()
+            .next()
+            .map(|p| p.trim_end_matches(':').to_string())
+    } else if let Some(rest) = raw.strip_prefix("koneksi timeout pada provider ") {
+        rest.split_whitespace()
+            .next()
+            .map(|p| p.trim_end_matches(':').to_string())
+    } else if let Some(rest) = raw.strip_prefix("Gagal memanggil API provider ") {
+        rest.split_whitespace()
+            .next()
+            .map(|p| p.trim_end_matches(':').to_string())
+    } else if let Some(rest) = raw.strip_prefix("Gagal membaca stream dari provider ") {
+        rest.split_whitespace()
+            .next()
+            .map(|p| p.trim_end_matches(':').to_string())
     } else if let Some(rest) = raw.strip_prefix("Gagal memanggil endpoint /models provider ") {
         rest.split(':').next().map(|s| s.trim().to_string())
     } else if raw.starts_with("Error dari Google Gemini API") {
@@ -110,9 +126,25 @@ pub fn format_api_error(raw: &str) -> String {
         return format!("✖ {}: Server sedang mengalami gangguan / overload (HTTP 5xx)", provider_prefix);
     }
 
-    // 6. Network / DNS / Timeout
-    if lower.contains("timeout") || lower.contains("timed out") || lower.contains("connection refused") || lower.contains("failed to lookup address") {
-        return format!("✖ {}: Gagal terhubung ke jaringan provider (Timeout / Jaringan)", provider_prefix);
+    // 6. Network / DNS / Timeout (preserve concise real cause so user knows what actually timed out)
+    if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("error sending request")
+        || lower.contains("failed to lookup address")
+    {
+        let compact: String = raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(110)
+            .collect();
+        return format!(
+            "✖ {}: Gagal terhubung ke jaringan provider (Timeout / Jaringan: {})",
+            provider_prefix, compact
+        );
     }
 
     // 7. Try parsing JSON error message if present: {"error": {"message": "..."}}

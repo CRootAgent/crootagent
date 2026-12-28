@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 #[command(
     name = "lontar",
     author = "Ahmad Zakky Nurfauzan (NPM 714250028) & Izat Ibrahimovic Irawan (NPM 714250024)",
-    version = "4.2",
+    version = "5.0",
     about = "Ultra-lightweight CLI AI Agent with NotebookLM document integration, universal free LLM routing, and OpenCode-inspired terminal UX",
     long_about = "LONTAR CLI is an ultra-lightweight, resilient AI Agent built in Rust.\nFeatures deep document grounding (NotebookLM-in-terminal), instant access to universal free LLMs (Groq, Gemini, DeepSeek, OpenRouter, GitHub Models, SambaNova, Mistral, Ollama) with auto-failover, and OpenCode-inspired terminal UI."
 )]
@@ -84,6 +84,15 @@ pub enum Commands {
     /// Inspect local SQLite CRUD database
     Db(DbArgs),
 
+    /// Show local token usage summary recorded by Lontar CLI
+    Usage,
+
+    /// Start an optional localhost HTTP bridge for Lontar Web Console
+    Serve(ServeArgs),
+
+    /// Shortcut to export all configured providers as a scannable 260px QR card
+    Qr,
+
     /// Run project tests (cargo test) and optionally report code coverage
     Test(TestArgs),
 
@@ -108,6 +117,17 @@ pub struct UpdateArgs {
     /// Only check for updates without printing install commands
     #[arg(long)]
     pub check: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ServeArgs {
+    /// Localhost port for the bridge server (binds 127.0.0.1 only)
+    #[arg(long, default_value_t = 11435)]
+    pub port: u16,
+
+    /// Optional bearer token (auto-generated when omitted)
+    #[arg(long)]
+    pub token: Option<String>,
 }
 
 #[derive(Args, Debug, Clone)]

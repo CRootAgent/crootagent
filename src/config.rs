@@ -111,7 +111,19 @@ pub fn default_auto_compact() -> bool {
 }
 
 pub fn default_compact_threshold_tokens() -> usize {
-    28_000
+    64_000
+}
+
+pub fn default_notify_on_complete() -> bool {
+    true
+}
+
+pub fn default_auto_failover() -> bool {
+    true
+}
+
+pub fn default_reasoning_effort() -> Option<String> {
+    Some("high".to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,10 +137,25 @@ pub struct Config {
     pub auto_compact: bool,
     #[serde(default = "default_compact_threshold_tokens")]
     pub compact_threshold_tokens: usize,
+    /// Optional explicit context window limit in tokens (e.g. 32768 for 32k APIs)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
     pub sandbox_shell: bool,
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub temperature: Option<f32>,
+    /// Reasoning effort for thinking models ("off", "low", "medium", "high")
+    #[serde(default = "default_reasoning_effort")]
+    pub reasoning_effort: Option<String>,
+    /// Optional multi-step orchestrator mode (off by default to protect free-tier quotas)
+    #[serde(default)]
+    pub orchestrator_enabled: bool,
+    /// Send desktop/terminal notification when a generation completes
+    #[serde(default = "default_notify_on_complete")]
+    pub notify_on_complete: bool,
+    /// Automatically fail over to backup models/providers on rate limit, timeout, or outage
+    #[serde(default = "default_auto_failover")]
+    pub auto_failover: bool,
     pub language: Option<String>,
 
     // Groq (Free fast inference)
@@ -240,9 +267,14 @@ impl Default for Config {
             max_iterations: 25,
             auto_compact: true,
             compact_threshold_tokens: default_compact_threshold_tokens(),
+            context_window: None,
             sandbox_shell: std::env::var("LONTAR_SANDBOX").ok().as_deref() == Some("1"),
             system_prompt: None,
             temperature: None,
+            reasoning_effort: default_reasoning_effort(),
+            orchestrator_enabled: false,
+            notify_on_complete: default_notify_on_complete(),
+            auto_failover: default_auto_failover(),
             language: std::env::var("LONTAR_LANG").ok().filter(|s| crate::i18n::UiLang::from_code(s).is_some()),
 
             groq_api_key: std::env::var("GROQ_API_KEY").ok(),
@@ -297,6 +329,86 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Normalize configured reasoning effort ("low", "medium", "high"), or None when off/unset.
+    pub fn normalized_reasoning_effort(&self) -> Option<&'static str> {
+        match self
+            .reasoning_effort
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("low") => Some("low"),
+            Some("medium") => Some("medium"),
+            Some("high") => Some("high"),
+            _ => None,
+        }
+    }
+
+    /// Record a context-window token limit learned dynamically from an API error response.
+    pub fn record_learned_context_window(provider: &str, model: &str, limit_tokens: usize) {
+        if !(2_048..=4_000_000).contains(&limit_tokens) {
+            return;
+        }
+        let cache = Self::learned_context_cache();
+        if let Ok(mut map) = cache.lock() {
+            let key = format!(
+                "{}:{}",
+                Self::canonical_provider_name(provider),
+                model.trim().to_ascii_lowercase()
+            );
+            map.insert(key, limit_tokens);
+        }
+    }
+
+    pub fn learned_context_window(provider: &str, model: &str) -> Option<usize> {
+        let cache = Self::learned_context_cache();
+        let map = cache.lock().ok()?;
+        let key = format!(
+            "{}:{}",
+            Self::canonical_provider_name(provider),
+            model.trim().to_ascii_lowercase()
+        );
+        map.get(&key).copied()
+    }
+
+    fn learned_context_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+            std::sync::OnceLock::new();
+        CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    /// Resolve effective context window (tokens) for a provider/model.
+    pub fn effective_context_window(&self, provider: &str, model: &str) -> usize {
+        if let Some(learned) = Self::learned_context_window(provider, model) {
+            return learned;
+        }
+        if let Some(explicit) = self.context_window {
+            return explicit.max(4_096);
+        }
+        let m = model.to_ascii_lowercase();
+        if m.contains("8k") || m.contains("8192") {
+            return 8_192;
+        }
+        if m.contains("16k") || m.contains("16384") {
+            return 16_384;
+        }
+        if m.contains("32k") || m.contains("32768") || m.contains("gemma2-9b") || m.contains("mixtral-8x7b") {
+            return 32_768;
+        }
+        if m.contains("gemini") {
+            return 1_000_000;
+        }
+        128_000
+    }
+
+    /// Effective auto-compact token threshold adapted to the active model's context window.
+    pub fn effective_compact_threshold(&self, provider: &str, model: &str) -> usize {
+        let cw = self.effective_context_window(provider, model);
+        // Reserve ~30% for output tokens, tool schemas, and safety margin
+        let safe_input = (cw * 70) / 100;
+        self.compact_threshold_tokens.min(safe_input).max(2_000)
+    }
+
     /// Clean configuration defaults without inspecting shell environment variables.
     pub fn default_without_env() -> Self {
         Self {
@@ -306,9 +418,14 @@ impl Config {
             max_iterations: 25,
             auto_compact: true,
             compact_threshold_tokens: default_compact_threshold_tokens(),
+            context_window: None,
             sandbox_shell: false,
             system_prompt: None,
             temperature: None,
+            reasoning_effort: default_reasoning_effort(),
+            orchestrator_enabled: false,
+            notify_on_complete: default_notify_on_complete(),
+            auto_failover: default_auto_failover(),
             language: None,
 
             groq_api_key: None,
@@ -1055,6 +1172,16 @@ impl Config {
                     self.compact_threshold_tokens = n.max(2000);
                 }
             }
+            "context_window" => {
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("none") {
+                    self.context_window = None;
+                } else {
+                    let n = trimmed.parse::<usize>().map_err(|_| {
+                        anyhow::anyhow!("context_window '{}' tidak valid. Contoh: 32768 atau auto.", trimmed)
+                    })?;
+                    self.context_window = Some(n.max(4096));
+                }
+            }
             "sandbox_shell" => {
                 self.sandbox_shell = matches!(trimmed.to_lowercase().as_str(), "true" | "1" | "on" | "yes");
             }
@@ -1076,6 +1203,48 @@ impl Config {
                         anyhow::bail!("Temperature harus berada di rentang 0.0 sampai 2.0.");
                     }
                     self.temperature = Some(t);
+                }
+            }
+            "reasoning_effort" | "reasoning" => {
+                match trimmed.to_ascii_lowercase().as_str() {
+                    "" | "off" | "none" | "default" => self.reasoning_effort = None,
+                    "low" | "medium" | "high" => {
+                        self.reasoning_effort = Some(trimmed.to_ascii_lowercase());
+                    }
+                    _ => anyhow::bail!(
+                        "Reasoning effort '{}' tidak valid. Pilihan: off, low, medium, high.",
+                        trimmed
+                    ),
+                }
+            }
+            "orchestrator_enabled" | "orchestrator" => {
+                match trimmed.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => self.orchestrator_enabled = true,
+                    "false" | "0" | "no" | "off" => self.orchestrator_enabled = false,
+                    _ => anyhow::bail!(
+                        "Nilai orchestrator_enabled '{}' tidak valid. Gunakan true/false.",
+                        trimmed
+                    ),
+                }
+            }
+            "notify_on_complete" | "notify" => {
+                match trimmed.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => self.notify_on_complete = true,
+                    "false" | "0" | "no" | "off" => self.notify_on_complete = false,
+                    _ => anyhow::bail!(
+                        "Nilai notify_on_complete '{}' tidak valid. Gunakan true/false.",
+                        trimmed
+                    ),
+                }
+            }
+            "auto_failover" | "failover" => {
+                match trimmed.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => self.auto_failover = true,
+                    "false" | "0" | "no" | "off" => self.auto_failover = false,
+                    _ => anyhow::bail!(
+                        "Nilai auto_failover '{}' tidak valid. Gunakan true/false.",
+                        trimmed
+                    ),
                 }
             }
             "language" | "lang" | "bahasa" => {

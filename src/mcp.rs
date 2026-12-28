@@ -35,6 +35,7 @@ pub struct McpRemoteToolMeta {
     pub tool_name: String,
     pub description: String,
     pub input_schema: Value,
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -203,31 +204,47 @@ impl McpProcessClient {
 
     async fn list_tools(&mut self) -> Result<Vec<McpRemoteToolMeta>> {
         self.ensure_connected().await?;
-        let res = self
-            .send_request("tools/list", json!({}), Duration::from_secs(10))
-            .await?;
         let mut list = Vec::new();
-        if let Some(arr) = res.get("tools").and_then(|v| v.as_array()) {
-            for item in arr {
-                let Some(tool_name) = item.get("name").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let description = item
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("MCP external tool")
-                    .to_string();
-                let input_schema = item
-                    .get("inputSchema")
-                    .cloned()
-                    .filter(|v| v.is_object())
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                list.push(McpRemoteToolMeta {
-                    server_name: self.server_name.clone(),
-                    tool_name: tool_name.to_string(),
-                    description,
-                    input_schema,
-                });
+        let mut cursor: Option<String> = None;
+        for _page in 0..20 {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let res = self
+                .send_request("tools/list", params, Duration::from_secs(15))
+                .await?;
+            if let Some(arr) = res.get("tools").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let Some(tool_name) = item.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let description = item
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("MCP external tool")
+                        .to_string();
+                    let input_schema = item
+                        .get("inputSchema")
+                        .cloned()
+                        .filter(|v| v.is_object())
+                        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                    let read_only = item
+                        .pointer("/annotations/readOnlyHint")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    list.push(McpRemoteToolMeta {
+                        server_name: self.server_name.clone(),
+                        tool_name: tool_name.to_string(),
+                        description,
+                        input_schema,
+                        read_only,
+                    });
+                }
+            }
+            match res.get("nextCursor").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                Some(next) => cursor = Some(next.to_string()),
+                None => break,
             }
         }
         Ok(list)
@@ -242,7 +259,7 @@ impl McpProcessClient {
                     "name": tool_name,
                     "arguments": args
                 }),
-                Duration::from_secs(30),
+                Duration::from_secs(90),
             )
             .await?;
 
@@ -266,27 +283,37 @@ impl McpProcessClient {
         if is_err {
             bail!("MCP tool error: {}", body);
         }
+        const MAX_MCP_CHARS: usize = 48_000;
+        if body.chars().count() > MAX_MCP_CHARS {
+            let clipped: String = body.chars().take(MAX_MCP_CHARS).collect();
+            return Ok(format!(
+                "{}\n... [Output MCP dipotong pada {} dari {} karakter]",
+                clipped,
+                MAX_MCP_CHARS,
+                body.chars().count()
+            ));
+        }
         Ok(body)
     }
 }
 
 pub struct McpToolAdapter {
-    exposed_name: String,
+    exposed_name: &'static str,
     tool_name: String,
-    description: String,
+    description: &'static str,
     parameters: Value,
+    read_only: bool,
     client: Arc<Mutex<McpProcessClient>>,
 }
 
 #[async_trait]
 impl Tool for McpToolAdapter {
     fn name(&self) -> &'static str {
-        // Registry expects &'static str; intern MCP tool names once with bounded config set.
-        Box::leak(self.exposed_name.clone().into_boxed_str())
+        self.exposed_name
     }
 
     fn description(&self) -> &'static str {
-        Box::leak(self.description.clone().into_boxed_str())
+        self.description
     }
 
     fn parameters(&self) -> Value {
@@ -294,7 +321,7 @@ impl Tool for McpToolAdapter {
     }
 
     fn is_destructive(&self) -> bool {
-        true
+        !self.read_only
     }
 
     async fn execute(&self, args: &Value) -> Result<String> {
@@ -356,10 +383,11 @@ pub async fn discover_mcp_tools(config: &Config) -> (Vec<Arc<dyn Tool>>, Vec<Mcp
                     );
                     let desc = format!("[MCP:{}] {}", meta.server_name, meta.description);
                     tools.push(Arc::new(McpToolAdapter {
-                        exposed_name,
+                        exposed_name: Box::leak(exposed_name.into_boxed_str()),
                         tool_name: meta.tool_name,
-                        description: desc,
+                        description: Box::leak(desc.into_boxed_str()),
                         parameters: meta.input_schema,
+                        read_only: meta.read_only,
                         client: client.clone(),
                     }));
                 }

@@ -55,20 +55,26 @@ pub fn decode_html_entities(input: &str) -> String {
 }
 
 /// Convert raw HTML into clean readable plain text/Markdown, dropping scripts and styles.
+/// Uses ASCII lowercasing byte-by-byte so byte offsets always match `html` safely even with Unicode.
 pub fn html_to_readable_text(html: &str, max_chars: usize) -> String {
-    let lower = html.to_lowercase();
-    let mut cleaned = String::with_capacity(html.len());
-    let mut i = 0;
+    let lower_bytes: Vec<u8> = html.bytes().map(|b| b.to_ascii_lowercase()).collect();
+    let html_bytes = html.as_bytes();
+    let mut cleaned_bytes = Vec::with_capacity(html_bytes.len());
+    let mut i = 0usize;
 
-    while i < html.len() {
-        let rest_lower = &lower[i..];
+    while i < html_bytes.len() {
+        let rest_lower = &lower_bytes[i..];
         let mut skipped = false;
-        for tag in ["<script", "<style", "<noscript", "<svg"] {
+        for tag in [b"<script".as_slice(), b"<style", b"<noscript", b"<svg"] {
             if rest_lower.starts_with(tag) {
-                let close_tag = format!("</{}>", &tag[1..]);
-                if let Some(end_rel) = rest_lower.find(&close_tag) {
-                    i += end_rel + close_tag.len();
-                    cleaned.push('\n');
+                let close_tag = format!("</{}>", std::str::from_utf8(&tag[1..]).unwrap_or(""));
+                let close_bytes = close_tag.as_bytes();
+                if let Some(end_rel) = rest_lower
+                    .windows(close_bytes.len())
+                    .position(|w| w == close_bytes)
+                {
+                    i += end_rel + close_bytes.len();
+                    cleaned_bytes.push(b'\n');
                     skipped = true;
                     break;
                 }
@@ -77,13 +83,10 @@ pub fn html_to_readable_text(html: &str, max_chars: usize) -> String {
         if skipped {
             continue;
         }
-        if let Some(ch) = html[i..].chars().next() {
-            cleaned.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        cleaned_bytes.push(html_bytes[i]);
+        i += 1;
     }
+    let cleaned = String::from_utf8_lossy(&cleaned_bytes);
 
     let mut stripped = String::with_capacity(cleaned.len());
     let mut in_tag = false;
@@ -94,16 +97,25 @@ pub fn html_to_readable_text(html: &str, max_chars: usize) -> String {
             tag_buf.clear();
         } else if ch == '>' && in_tag {
             in_tag = false;
-            let t = tag_buf.trim().to_lowercase();
-            if t.starts_with("p")
-                || t.starts_with("/p")
-                || t.starts_with("div")
-                || t.starts_with("/div")
+            let t = tag_buf.trim().to_ascii_lowercase();
+            let is_heading = (t.starts_with('h') || t.starts_with("/h"))
+                && t.trim_start_matches('/')
+                    .chars()
+                    .nth(1)
+                    .map(|c| matches!(c, '1'..='6'))
+                    .unwrap_or(false);
+            if t == "p"
+                || t.starts_with("p ")
+                || t == "/p"
+                || t == "div"
+                || t.starts_with("div ")
+                || t == "/div"
                 || t.starts_with("br")
-                || t.starts_with("li")
-                || t.starts_with("tr")
-                || t.starts_with('h')
-                || t.starts_with("/h")
+                || t == "li"
+                || t.starts_with("li ")
+                || t == "tr"
+                || t.starts_with("tr ")
+                || is_heading
             {
                 stripped.push('\n');
             }
@@ -771,7 +783,11 @@ impl Tool for WebFetchTool {
                 },
                 "max_chars": {
                     "type": "integer",
-                    "description": "Batas karakter output (opsional, default: 12000)"
+                    "description": "Batas karakter output (opsional, default: 12000, maks: 50000)"
+                },
+                "start_char": {
+                    "type": "integer",
+                    "description": "Offset karakter awal untuk pagination halaman panjang (opsional, default: 0)"
                 }
             },
             "required": ["url"]
@@ -795,6 +811,31 @@ impl Tool for WebFetchTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(12_000)
             .clamp(500, 50_000) as usize;
+        let start_char = args
+            .get("start_char")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let fetch_limit = start_char.saturating_add(max_chars).min(200_000);
+        let slice_page = |full: &str| -> String {
+            let total = full.chars().count();
+            if start_char == 0 && total <= max_chars {
+                return full.to_string();
+            }
+            let slice: String = full.chars().skip(start_char).take(max_chars).collect();
+            let shown = slice.chars().count();
+            if start_char + shown < total {
+                format!(
+                    "{}\n\n... [Menampilkan karakter {}-{} dari {} — lanjutkan dengan start_char={}]",
+                    slice,
+                    start_char,
+                    start_char + shown,
+                    total,
+                    start_char + shown
+                )
+            } else {
+                slice
+            }
+        };
 
         let client = build_http_client(18);
         let direct_attempt = client.get(url).send().await;
@@ -810,17 +851,18 @@ impl Tool for WebFetchTool {
             let body = resp.text().await.unwrap_or_default();
 
             if status.is_success() {
-                let extracted = if content_type.contains("json")
+                let raw_extracted = if content_type.contains("json")
                     || content_type.contains("text/plain")
                     || content_type.contains("markdown")
                 {
-                    truncate_with_note(&body, max_chars)
+                    truncate_with_note(&body, fetch_limit)
                 } else {
-                    html_to_readable_text(&body, max_chars)
+                    html_to_readable_text(&body, fetch_limit)
                 };
+                let extracted = slice_page(&raw_extracted);
 
-                let lower_ex = extracted.to_lowercase();
-                let looks_js_blocked = extracted.trim().chars().count() < 160
+                let lower_ex = raw_extracted.to_lowercase();
+                let looks_js_blocked = raw_extracted.trim().chars().count() < 160
                     && (lower_ex.contains("enable javascript") || lower_ex.is_empty());
 
                 if !looks_js_blocked && !extracted.trim().is_empty() {
@@ -834,19 +876,21 @@ impl Tool for WebFetchTool {
 
         // Fallback 1: Exa Contents API bila exa_api_key tersedia
         if let Some(exa_key) = resolve_exa_api_key() {
-            if let Ok(exa_text) = fetch_via_exa_contents(&client, &exa_key, url, max_chars).await {
+            if let Ok(exa_text) = fetch_via_exa_contents(&client, &exa_key, url, fetch_limit).await {
                 return Ok(format!(
                     "=== WEB EXAMINE (Exa Contents): {} ===\n\n{}",
-                    url, exa_text
+                    url,
+                    slice_page(&exa_text)
                 ));
             }
         }
 
         // Fallback 2: Jina Reader (r.jina.ai) gratis untuk halaman SPA/diblokir langsung
-        if let Ok(jina_text) = fetch_via_jina_reader(&client, url, max_chars).await {
+        if let Ok(jina_text) = fetch_via_jina_reader(&client, url, fetch_limit).await {
             return Ok(format!(
                 "=== WEB EXAMINE (Jina Reader): {} ===\n\n{}",
-                url, jina_text
+                url,
+                slice_page(&jina_text)
             ));
         }
 

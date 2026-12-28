@@ -1,5 +1,16 @@
 # Changelog Lontar CLI
 
+## v5.0
+
+### Fitur Baru & Peningkatan Besar
+- **Arsitektur Modular & SQLite v2 FTS5 BM25:** Memecah modul besar ke `src/agent/`, `src/document/`, `src/tools/document_search.rs`, dan `src/tui/notify.rs`; mengaktifkan SQLite `WAL` mode, indeks pencarian penuh `FTS5 BM25`, serta tabel pencatatan `token_usage_logs` dan `messages`.
+- **Ekstraksi Multi-Format Lengkap & Aman:** Dukungan native `.pdf`, `.docx`, `.pptx` (beserta speaker notes), `.xlsx`, `.epub` (urutan `<spine>`), dan arsip `.zip` berproteksi batas ukuran/path traversal.
+- **Ketangguhan Loop Agen & Deep Research:** Batas iterasi adaptif hingga 150 langkah dengan deteksi *doom-loop*/osilasi A-B, sintesis akhir bebas tool, pemangkasan proaktif untuk menjaga context window `32k`, serta paginasi `find_files`, `grep_search`, `repo_outline`, dan `read_file`.
+- **Optimasi Performa CLI & KV-Cache:** Shared global `reqwest::Client` (`http2`, `gzip`, TCP keep-alive), stabilitas prefix KV-cache + `cache_control: ephemeral` Anthropic, skema tool kontekstual, peta root workspace otomatis di awal sesi, `edit_file` 3-tingkat toleran spasi/indentasi dengan petunjuk baris terdekat, `spawn_blocking` pada pencarian/baca file, profil rilis `LTO` + `strip`, serta simpan/list sesi JSON ringkas.
+- **TUI Ringan & Notifikasi 3-Nada:** Loop redraw *dirty-flag* adaptif, cache render Markdown per pesan & *viewport-only draw*, cache `cwd`/`git_branch`/indeks `@file`, serta 3 suara & banner kustom berbeda untuk Selesai (`D5->A5->D6`), Failover (`E5->G5->E5`), dan Error/teks merah (`F4->C4`) beserta `/notify test [failover|error]`.
+- **Failover Presisi & Smart `/retry`:** Klasifikasi HTTP status eksak tanpa *false positive* angka ID/token, percobaan ulang 1x berjeda `Retry-After`, *cooldown* berbasis 2 kegagalan beruntun, failover non-sticky + perintah `/failover [on|off]`, serta pelestarian progres tool saat error/interupsi sehingga `/retry` melanjutkan langsung dari titik terakhir.
+- **Pengujian:** Seluruh `121/121` tes Rust lulus (unit & integrasi lintas 13 biner uji).
+
 ## v4.2
 
 ### Perbaikan

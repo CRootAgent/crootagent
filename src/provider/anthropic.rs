@@ -149,6 +149,7 @@ pub struct AnthropicProvider {
     api_key: String,
     model: String,
     base_url: String,
+    temperature: Option<f32>,
     client: Client,
 }
 
@@ -158,8 +159,14 @@ impl AnthropicProvider {
             api_key,
             model,
             base_url,
-            client: Client::builder().build().unwrap_or_default(),
+            temperature: None,
+            client: super::shared_http_client().clone(),
         }
+    }
+
+    pub fn with_temperature(mut self, temperature: Option<f32>) -> Self {
+        self.temperature = temperature;
+        self
     }
 }
 
@@ -178,6 +185,7 @@ pub struct AnthropicStreamAcc {
     stop_reason: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
+    progress_events: usize,
 }
 
 impl AnthropicStreamAcc {
@@ -190,7 +198,12 @@ impl AnthropicStreamAcc {
             stop_reason: None,
             input_tokens: 0,
             output_tokens: 0,
+            progress_events: 0,
         }
+    }
+
+    pub fn progress_events(&self) -> usize {
+        self.progress_events
     }
 
     pub fn apply_sse_data(
@@ -202,8 +215,10 @@ impl AnthropicStreamAcc {
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
         }
-        let val: Value = serde_json::from_str(trimmed)
-            .with_context(|| format!("Gagal parse frame SSE Anthropic: {}", trimmed))?;
+        let val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => return Ok(()), // Ignore non-JSON keepalive SSE frames
+        };
         let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match ev_type {
             "error" => anyhow::bail!("Stream error Anthropic: {}", val),
@@ -218,6 +233,7 @@ impl AnthropicStreamAcc {
                     if block.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
                         let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        self.progress_events += 1;
                         self.tool_calls.insert(
                             idx,
                             AnthropicPartialTool {
@@ -235,6 +251,9 @@ impl AnthropicStreamAcc {
                     match delta.get("type").and_then(|v| v.as_str()).unwrap_or("") {
                         "text_delta" => {
                             if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {
+                                if !t.is_empty() {
+                                    self.progress_events += 1;
+                                }
                                 self.text.push_str(t);
                                 if let Some(cb) = on_delta {
                                     cb(StreamDelta::Text(t.to_string()));
@@ -243,6 +262,9 @@ impl AnthropicStreamAcc {
                         }
                         "thinking_delta" => {
                             if let Some(t) = delta.get("thinking").and_then(|v| v.as_str()) {
+                                if !t.is_empty() {
+                                    self.progress_events += 1;
+                                }
                                 self.thinking.push_str(t);
                                 if let Some(cb) = on_delta {
                                     cb(StreamDelta::Reasoning(t.to_string()));
@@ -251,6 +273,9 @@ impl AnthropicStreamAcc {
                         }
                         "input_json_delta" => {
                             if let Some(pj) = delta.get("partial_json").and_then(|v| v.as_str()) {
+                                if !pj.is_empty() {
+                                    self.progress_events += 1;
+                                }
                                 if let Some(entry) = self.tool_calls.get_mut(&idx) {
                                     entry.arguments.push_str(pj);
                                 }
@@ -263,6 +288,7 @@ impl AnthropicStreamAcc {
             "message_delta" => {
                 if let Some(sr) = val.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
                     self.stop_reason = Some(sr.to_string());
+                    self.progress_events += 1;
                 }
                 if let Some(out_tok) = val.pointer("/usage/output_tokens").and_then(|v| v.as_u64()) {
                     self.output_tokens = out_tok;
@@ -393,17 +419,21 @@ impl AnthropicProvider {
 
         let mut body = json!({
             "model": self.model,
-            "max_tokens": 8192,
+            "max_tokens": 16384,
             "messages": formatted_messages,
         });
         if stream {
             body["stream"] = json!(true);
         }
         if !system_prompt.is_empty() {
-            body["system"] = json!(system_prompt);
+            body["system"] = json!([{
+                "type": "text",
+                "text": system_prompt,
+                "cache_control": { "type": "ephemeral" }
+            }]);
         }
         if !tools.is_empty() {
-            let tools_json: Vec<Value> = tools
+            let mut tools_json: Vec<Value> = tools
                 .iter()
                 .map(|t| {
                     json!({
@@ -413,8 +443,17 @@ impl AnthropicProvider {
                     })
                 })
                 .collect();
+            if let Some(last) = tools_json.last_mut() {
+                last["cache_control"] = json!({ "type": "ephemeral" });
+            }
             body["tools"] = json!(tools_json);
         }
+        super::apply_anthropic_reasoning_effort(
+            &mut body,
+            &self.model,
+            super::active_reasoning_effort(),
+        );
+        super::apply_anthropic_temperature(&mut body, self.temperature);
         body
     }
 }
@@ -437,22 +476,27 @@ impl LlmProvider for AnthropicProvider {
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
         let body = self.build_request_body(messages, tools, false);
 
-        let res = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("Gagal memanggil API Anthropic di {}", url))?;
+        let res = super::send_with_ttfb_timeout(
+            self.client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body),
+            "anthropic",
+            &url,
+        )
+        .await?;
 
         let status = res.status();
-        let res_text = res.text().await.unwrap_or_default();
+        let headers = res.headers().clone();
+        let res_text = super::read_response_text_guarded(res, "anthropic").await?;
 
         if !status.is_success() {
-            anyhow::bail!("Error dari Anthropic API (HTTP {}): {}", status, res_text);
+            anyhow::bail!(
+                "{}",
+                super::format_provider_http_error("Anthropic API", status, &headers, &res_text)
+            );
         }
 
         let res_json: Value = serde_json::from_str(&res_text)
@@ -469,21 +513,26 @@ impl LlmProvider for AnthropicProvider {
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
         let body = self.build_request_body(messages, tools, true);
 
-        let mut res = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("Gagal memanggil API Anthropic di {}", url))?;
+        let mut res = super::send_with_ttfb_timeout(
+            self.client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body),
+            "anthropic",
+            &url,
+        )
+        .await?;
 
         let status = res.status();
         if !status.is_success() {
+            let headers = res.headers().clone();
             let res_text = res.text().await.unwrap_or_default();
-            anyhow::bail!("Error dari Anthropic API (HTTP {}): {}", status, res_text);
+            anyhow::bail!(
+                "{}",
+                super::format_provider_http_error("Anthropic API", status, &headers, &res_text)
+            );
         }
 
         let is_sse = res
@@ -494,7 +543,7 @@ impl LlmProvider for AnthropicProvider {
             .unwrap_or(false);
 
         if !is_sse {
-            let res_text = res.text().await.unwrap_or_default();
+            let res_text = super::read_response_text_guarded(res, "anthropic").await?;
             let res_json: Value = serde_json::from_str(&res_text)
                 .with_context(|| "Gagal parse respons JSON dari Anthropic")?;
             let resp = parse_anthropic_json_response(&self.model, &res_json);
@@ -511,10 +560,25 @@ impl LlmProvider for AnthropicProvider {
 
         let mut reader = SseLineReader::default();
         let mut acc = AnthropicStreamAcc::new(self.model.clone());
-        while let Some(chunk) = res.chunk().await? {
+        let stream_started = tokio::time::Instant::now();
+        let mut last_data_at = stream_started;
+        while let Some(chunk) = super::next_sse_chunk_guarded(
+            &mut res,
+            "anthropic",
+            stream_started,
+            last_data_at,
+            super::PROVIDER_STREAM_IDLE_TIMEOUT,
+            super::PROVIDER_STREAM_MAX_DURATION,
+        )
+        .await?
+        {
             for line in reader.push_bytes(&chunk) {
                 if let Some(data) = line.strip_prefix("data:") {
+                    let prev_progress = acc.progress_events();
                     acc.apply_sse_data(data, on_delta)?;
+                    if acc.progress_events() > prev_progress {
+                        last_data_at = tokio::time::Instant::now();
+                    }
                 }
             }
         }

@@ -86,7 +86,15 @@ impl Tool for FindFilesTool {
                 },
                 "max_results": {
                     "type": "integer",
-                    "description": "Maksimum jumlah file (opsional, default: 60)"
+                    "description": "Maksimum jumlah file (opsional, default: 120, maks: 500)"
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Lewati N hasil pertama untuk pagination (opsional, default: 0)"
+                },
+                "respect_gitignore": {
+                    "type": "boolean",
+                    "description": "Patuhi .gitignore lokal (opsional, default: true)"
                 }
             }
         })
@@ -103,20 +111,53 @@ impl Tool for FindFilesTool {
         let max_results = args
             .get("max_results")
             .and_then(|v| v.as_u64())
-            .unwrap_or(60)
-            .clamp(1, 300) as usize;
+            .unwrap_or(120)
+            .clamp(1, 500) as usize;
+        let offset = args
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let respect_gitignore = args
+            .get("respect_gitignore")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
 
-        let root = Path::new(root_str);
-        if !root.exists() {
-            anyhow::bail!("Direktori '{}' tidak ditemukan", root_str);
-        }
+        let root_owned = root_str.to_string();
+        let pattern_owned = pattern.clone();
+        let fetch_limit = offset.saturating_add(max_results).saturating_add(1).min(5_000);
 
-        let mut files = Vec::new();
-        collect_workspace_files(root, &pattern, max_results, &mut files);
-        if files.is_empty() {
-            Ok(format!("Tidak ada berkas cocok dengan pola '{}' di '{}'.", pattern, root_str))
+        let all_files = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+            let root = Path::new(&root_owned);
+            if !root.exists() {
+                anyhow::bail!("Direktori '{}' tidak ditemukan", root_owned);
+            }
+            let mut gitignore = GitignoreMatcher::from_root(root);
+            let mut files = Vec::new();
+            collect_with_matcher(
+                root,
+                &pattern_owned,
+                respect_gitignore,
+                &mut gitignore,
+                fetch_limit,
+                &mut files,
+            );
+            Ok(files)
+        })
+        .await??;
+        let total_seen = all_files.len();
+        let has_more = total_seen > offset.saturating_add(max_results);
+        let page: Vec<String> = all_files.into_iter().skip(offset).take(max_results).collect();
+        if page.is_empty() {
+            Ok(format!("Tidak ada berkas cocok dengan pola '{}' di '{}' (offset {}).", pattern, root_str, offset))
         } else {
-            Ok(format!("Ditemukan {} berkas:\n{}", files.len(), files.join("\n")))
+            let mut out = format!("Ditemukan {} berkas (mulai index {}):\n{}", page.len(), offset, page.join("\n"));
+            if has_more {
+                out.push_str(&format!(
+                    "\n... [Terpotong: masih ada berkas lain — lanjutkan dengan offset={}]",
+                    offset + page.len()
+                ));
+            }
+            Ok(out)
         }
     }
 }

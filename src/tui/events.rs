@@ -21,7 +21,7 @@ use crate::i18n::UiLang;
 use crate::media::{MediaEngine, MediaKind};
 use crate::session::{Session, SessionStore};
 use crate::skills;
-use crate::sync::{export_compact_qr_bundle, render_qr_unicode};
+use crate::sync::{export_compact_qr_bundle, render_qr_html_card, render_qr_unicode};
 
 use super::clipboard::{copy_to_clipboard, open_url_in_browser, read_clipboard_image_to_temp, truncate_text};
 use super::guide::{format_api_error, get_provider_guide};
@@ -34,6 +34,9 @@ use super::tasks::{
     spawn_agent_task, spawn_agent_task_with_media, spawn_compact_task, spawn_fetch_models_task,
     spawn_install_skill_task, spawn_mcp_sync_task, spawn_media_tool_task, spawn_test_task,
     start_prompt_task_with_media, start_queued_task, BgTaskOutput,
+};
+use super::notify::{
+    send_completion_notification, send_error_notification, send_failover_notification,
 };
 use super::{COLOR_PLAN, COLOR_STUDY};
 
@@ -131,21 +134,28 @@ pub async fn run_tui_with_media(
 
     let (task_tx, mut task_rx) = tokio::sync::mpsc::channel::<BgTaskOutput>(512);
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut needs_redraw = true;
+    let mut has_pending_stream_delta = false;
+    let mut last_draw_at = Instant::now();
+    let mut last_home_rot_bucket = 0u64;
+    let mut last_error_msg_count = app.messages.iter().filter(|m| m.sender == "Error").count();
+    let mut last_api_error = app.api_error.clone();
+    let mut last_failover_notified: Option<String> = None;
 
     loop {
-        app.spinner_frame = app.spinner_frame.wrapping_add(1);
-
         // Auto-disarm interrupt after 3 seconds without second Esc press
         if let Some(t) = app.armed_time {
             if t.elapsed().as_secs() >= 3 {
                 app.interrupt_armed = false;
                 app.armed_time = None;
+                needs_redraw = true;
             }
         }
         // Auto-clear clipboard notice after 3 seconds
         if let Some((_, t)) = &app.clipboard_notice {
             if t.elapsed().as_secs() >= 3 {
                 app.clipboard_notice = None;
+                needs_redraw = true;
             }
         }
 
@@ -153,6 +163,14 @@ pub async fn run_tui_with_media(
         while let Ok(output) = task_rx.try_recv() {
             match output {
                 BgTaskOutput::Progress(status) => {
+                    if (status.starts_with("Failover (") || status.starts_with("↻ Failover"))
+                        && last_failover_notified.as_deref() != Some(status.as_str())
+                    {
+                        last_failover_notified = Some(status.clone());
+                        if app.agent.config.notify_on_complete {
+                            send_failover_notification("Failover Provider", &status);
+                        }
+                    }
                     app.progress_status = Some(status.clone());
                     if app.progress_history.last() != Some(&status) {
                         app.progress_history.push(status);
@@ -160,10 +178,14 @@ pub async fn run_tui_with_media(
                             app.progress_history.remove(0);
                         }
                     }
+                    needs_redraw = true;
                 }
                 BgTaskOutput::StreamReset => {
                     app.streaming_text.clear();
                     app.streaming_reasoning.clear();
+                    app.stream_render_cache = None;
+                    has_pending_stream_delta = false;
+                    needs_redraw = true;
                 }
                 BgTaskOutput::StreamDelta { is_reasoning, chunk } => {
                     if is_reasoning {
@@ -174,6 +196,7 @@ pub async fn run_tui_with_media(
                     if app.scroll_offset_from_bottom <= 2 {
                         app.scroll_to_bottom();
                     }
+                    has_pending_stream_delta = true;
                 }
                 BgTaskOutput::ConfirmTool { request, responder } => {
                     app.pending_confirm = Some(PendingConfirmState {
@@ -182,6 +205,7 @@ pub async fn run_tui_with_media(
                         scroll_offset: 0,
                         max_scroll: 0,
                     });
+                    needs_redraw = true;
                 }
                 completed => {
                     active_task = None;
@@ -191,14 +215,31 @@ pub async fn run_tui_with_media(
                     app.progress_history.clear();
                     app.streaming_text.clear();
                     app.streaming_reasoning.clear();
+                    app.stream_render_cache = None;
+                    has_pending_stream_delta = false;
                     app.interrupt_armed = false;
                     app.armed_time = None;
                     app.pending_confirm = None;
+                    needs_redraw = true;
 
+                    let failover_already_notified = last_failover_notified.take().is_some();
                     let should_auto_dequeue;
 
                     match completed {
                         BgTaskOutput::Chat { reply, reasoning, usage, session, failover } => {
+                            if !failover_already_notified {
+                                if let Some(ref info) = failover {
+                                    if app.agent.config.notify_on_complete {
+                                        send_failover_notification(
+                                            "Failover Provider",
+                                            &format!(
+                                                "{} ({}) -> {} ({}): {}",
+                                                info.from_model, info.from_provider, info.to_model, info.to_provider, info.reason
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
                             app.session = session;
                             if let Some(ref u) = usage {
                                 app.session_usage.prompt_tokens += u.prompt_tokens;
@@ -220,9 +261,28 @@ pub async fn run_tui_with_media(
                             });
                             app.refresh_docs();
                             app.scroll_to_bottom();
+                            if app.agent.config.notify_on_complete {
+                                send_completion_notification(
+                                    "Lontar CLI selesai",
+                                    "Respons selesai dihasilkan.",
+                                );
+                            }
                             should_auto_dequeue = true;
                         }
                         BgTaskOutput::StudyGuide { reply, reasoning, usage, session, out_path, failover } => {
+                            if !failover_already_notified {
+                                if let Some(ref info) = failover {
+                                    if app.agent.config.notify_on_complete {
+                                        send_failover_notification(
+                                            "Failover Provider",
+                                            &format!(
+                                                "{} ({}) -> {} ({}): {}",
+                                                info.from_model, info.from_provider, info.to_model, info.to_provider, info.reason
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
                             app.session = session;
                             if let Some(ref u) = usage {
                                 app.session_usage.prompt_tokens += u.prompt_tokens;
@@ -241,9 +301,28 @@ pub async fn run_tui_with_media(
                             });
                             app.refresh_docs();
                             app.scroll_to_bottom();
+                            if app.agent.config.notify_on_complete {
+                                send_completion_notification(
+                                    "Lontar CLI selesai",
+                                    "Respons selesai dihasilkan.",
+                                );
+                            }
                             should_auto_dequeue = true;
                         }
                         BgTaskOutput::Prd { reply, reasoning, usage, session, out_path, failover } => {
+                            if !failover_already_notified {
+                                if let Some(ref info) = failover {
+                                    if app.agent.config.notify_on_complete {
+                                        send_failover_notification(
+                                            "Failover Provider",
+                                            &format!(
+                                                "{} ({}) -> {} ({}): {}",
+                                                info.from_model, info.from_provider, info.to_model, info.to_provider, info.reason
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
                             app.session = session;
                             if let Some(ref u) = usage {
                                 app.session_usage.prompt_tokens += u.prompt_tokens;
@@ -262,9 +341,28 @@ pub async fn run_tui_with_media(
                             });
                             app.refresh_docs();
                             app.scroll_to_bottom();
+                            if app.agent.config.notify_on_complete {
+                                send_completion_notification(
+                                    "Lontar CLI selesai",
+                                    "Respons selesai dihasilkan.",
+                                );
+                            }
                             should_auto_dequeue = true;
                         }
                         BgTaskOutput::Tasklist { reply, reasoning, usage, session, out_path, failover } => {
+                            if !failover_already_notified {
+                                if let Some(ref info) = failover {
+                                    if app.agent.config.notify_on_complete {
+                                        send_failover_notification(
+                                            "Failover Provider",
+                                            &format!(
+                                                "{} ({}) -> {} ({}): {}",
+                                                info.from_model, info.from_provider, info.to_model, info.to_provider, info.reason
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
                             app.session = session;
                             if let Some(ref u) = usage {
                                 app.session_usage.prompt_tokens += u.prompt_tokens;
@@ -284,6 +382,12 @@ pub async fn run_tui_with_media(
                             });
                             app.refresh_docs();
                             app.scroll_to_bottom();
+                            if app.agent.config.notify_on_complete {
+                                send_completion_notification(
+                                    "Lontar CLI selesai",
+                                    "Respons selesai dihasilkan.",
+                                );
+                            }
                             should_auto_dequeue = true;
                         }
                         BgTaskOutput::FetchedModels { provider, models } => {
@@ -394,6 +498,35 @@ pub async fn run_tui_with_media(
                             app.scroll_to_bottom();
                             should_auto_dequeue = false;
                         }
+                        BgTaskOutput::AgentError { error, session, completed_steps } => {
+                            let formatted = format_api_error(&error);
+                            app.api_error = Some(formatted.clone());
+                            let text = if completed_steps > 0 {
+                                app.session = session;
+                                let _ = SessionStore::save(&app.session);
+                                app.refresh_docs();
+                                format!(
+                                    "{}\n\n✔ Progres {} langkah tool sebelum error tetap tersimpan (perubahan file tidak hilang).\nKetik `/retry` untuk melanjutkan langsung dari titik terakhir tanpa mengulang dari awal.",
+                                    formatted, completed_steps
+                                )
+                            } else {
+                                format!(
+                                    "{}\n\nKetik `/retry` untuk mengulangi prompt terakhir.",
+                                    formatted
+                                )
+                            };
+                            app.messages.push(ChatMessageItem {
+                                sender: "Error".to_string(),
+                                text,
+                                reasoning: None,
+                                tokens: None,
+                                mode_name: app.mode.name().to_string(),
+                                mode_color: app.mode.color(),
+                                model_info: format!("{} {}", app.active_model, app.active_provider),
+                            });
+                            app.scroll_to_bottom();
+                            should_auto_dequeue = completed_steps == 0;
+                        }
                         BgTaskOutput::Error(err_msg) => {
                             let formatted = format_api_error(&err_msg);
                             app.api_error = Some(formatted.clone());
@@ -424,10 +557,105 @@ pub async fn run_tui_with_media(
             }
         }
 
-        terminal.draw(|f| ui(f, &mut app))?;
+        // Watchdog: if the background task panicked or exited without sending a result,
+        // recover loading state immediately so the TUI timer cannot hang indefinitely.
+        if app.is_loading && task_rx.is_empty() {
+            if active_task.as_ref().is_some_and(|h| h.is_finished()) {
+                let err_detail = match active_task.take() {
+                    Some(h) => match h.await {
+                        Ok(()) => "Tugas latar selesai tanpa mengirim balasan.".to_string(),
+                        Err(join_err) => format!("Tugas latar berhenti tak terduga: {}", join_err),
+                    },
+                    None => "Tugas latar berhenti tak terduga.".to_string(),
+                };
+                app.is_loading = false;
+                app.loading_started_at = None;
+                app.progress_status = None;
+                app.progress_history.clear();
+                app.streaming_text.clear();
+                app.streaming_reasoning.clear();
+                app.interrupt_armed = false;
+                app.armed_time = None;
+                app.pending_confirm = None;
+                app.messages.push(ChatMessageItem {
+                    sender: "Error".to_string(),
+                    text: format!(
+                        "{}\n\nKetik `/retry` untuk mengulangi prompt terakhir.",
+                        err_detail
+                    ),
+                    reasoning: None,
+                    tokens: None,
+                    mode_name: app.mode.name().to_string(),
+                    mode_color: app.mode.color(),
+                    model_info: format!("{} {}", app.active_model, app.active_provider),
+                });
+                app.scroll_to_bottom();
+                needs_redraw = true;
+            }
+        }
 
-        if event::poll(std::time::Duration::from_millis(40))? {
+        // Trigger distinct alert notification whenever ANY new red error message or api_error appears
+        let cur_error_msg_count = app.messages.iter().filter(|m| m.sender == "Error").count();
+        let has_new_error_msg = cur_error_msg_count > last_error_msg_count;
+        let has_new_api_error = app.api_error.is_some() && app.api_error != last_api_error;
+        if (has_new_error_msg || has_new_api_error) && app.agent.config.notify_on_complete {
+            let err_summary = if has_new_error_msg {
+                app.messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.sender == "Error")
+                    .map(|m| m.text.lines().next().unwrap_or("Terjadi error pada Lontar CLI"))
+                    .unwrap_or("Terjadi error pada Lontar CLI")
+            } else {
+                app.api_error
+                    .as_deref()
+                    .unwrap_or("Terjadi error pada Lontar CLI")
+            };
+            send_error_notification("Terjadi Error", err_summary);
+        }
+        last_error_msg_count = cur_error_msg_count;
+        last_api_error = app.api_error.clone();
+
+        // Throttle streaming & loading spinner redraws (smooth ~10-20 FPS active, ~0% CPU when idle)
+        if has_pending_stream_delta && last_draw_at.elapsed() >= std::time::Duration::from_millis(50) {
+            needs_redraw = true;
+        }
+        if app.is_loading && last_draw_at.elapsed() >= std::time::Duration::from_millis(100) {
+            app.spinner_frame = app.spinner_frame.wrapping_add(1);
+            needs_redraw = true;
+        }
+        if app.messages.is_empty() && !app.is_loading {
+            let rot = app.start_time.elapsed().as_secs() / 4;
+            if rot != last_home_rot_bucket {
+                last_home_rot_bucket = rot;
+                needs_redraw = true;
+            }
+        }
+
+        if needs_redraw {
+            terminal.draw(|f| ui(f, &mut app))?;
+            last_draw_at = Instant::now();
+            needs_redraw = false;
+            has_pending_stream_delta = false;
+        }
+
+        let poll_ms = if app.is_loading || has_pending_stream_delta {
+            35
+        } else if app.armed_time.is_some() || app.clipboard_notice.is_some() {
+            120
+        } else {
+            250
+        };
+
+        if event::poll(std::time::Duration::from_millis(poll_ms))? {
             let ev = event::read()?;
+            let is_passive_mouse_move = matches!(
+                ev,
+                Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved)
+            );
+            if !is_passive_mouse_move {
+                needs_redraw = true;
+            }
             match ev {
                 Event::Mouse(mouse) => {
                     match mouse.kind {
@@ -502,6 +730,9 @@ pub async fn run_tui_with_media(
                                             } else {
                                                 app.set_clipboard_notice("✖ Gagal menyalin ke clipboard OS");
                                             }
+                                        }
+                                        ClickAction::CopyAllMessages => {
+                                            app.copy_all_conversation();
                                         }
                                     }
                                 }
@@ -595,15 +826,15 @@ pub async fn run_tui_with_media(
                             if let Some(h) = active_task.take() {
                                 h.abort();
                             }
-                            app.is_loading = false;
-                            app.loading_started_at = None;
-                            app.progress_status = None;
-                            app.progress_history.clear();
-                            app.interrupt_armed = false;
-                            app.armed_time = None;
+                            let recovered = app.sync_session_progress_from_disk();
+                            app.reset_active_generation_state();
                             app.messages.push(ChatMessageItem {
                                 sender: "Lontar".to_string(),
-                                text: "· interrupted".to_string(),
+                                text: if recovered > 0 {
+                                    format!("· interrupted (progres {} langkah tool tersimpan; kirim 'lanjutkan' bila ingin meneruskan)", recovered)
+                                } else {
+                                    "· interrupted".to_string()
+                                },
                                 mode_name: app.mode.name().to_string(),
                                 mode_color: app.mode.color(),
                                 model_info: format!("{} {}", app.active_model, app.active_provider),
@@ -662,9 +893,55 @@ pub async fn run_tui_with_media(
                     }
                     continue;
                 }
-                // Loading State: Interrupt (Esc Esc / Ctrl+C), Force Run (Ctrl+F / Alt+Enter), or Enqueue Prompt (Enter)
-                if app.is_loading {
+                // Loading State: allow read-only/settings modals while generating,
+                // keep Interrupt (Esc Esc / Ctrl+C), Force Run (Ctrl+F / Alt+Enter), and Prompt Queue active when no modal is open.
+                let any_modal_open = app.show_commands_modal
+                    || app.show_models_modal
+                    || app.show_sessions_modal
+                    || app.show_sources_modal
+                    || app.show_skills_modal
+                    || app.show_permissions_modal
+                    || app.show_usage_modal
+                    || app.show_media_modal
+                    || app.show_language_modal;
+                if app.is_loading && !any_modal_open {
                     match (key.modifiers, key.code) {
+                        (KeyModifiers::CONTROL, KeyCode::Char('p')) => {
+                            app.show_commands_modal = true;
+                            app.command_search.clear();
+                            app.selected_command_index = 0;
+                            app.palette_scroll_offset = 0;
+                        }
+                        (KeyModifiers::CONTROL, KeyCode::Char('o')) => {
+                            app.open_permissions_modal();
+                        }
+                        (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
+                            app.open_usage_modal();
+                        }
+                        (KeyModifiers::CONTROL, KeyCode::Char('t')) => {
+                            app.show_sources_modal = !app.show_sources_modal;
+                        }
+                        (KeyModifiers::CONTROL, KeyCode::Char('g')) => {
+                            app.open_media_modal();
+                        }
+                        (KeyModifiers::CONTROL, KeyCode::Char('y')) => {
+                            let sel = app.extract_selected_chat_text();
+                            if !sel.is_empty() {
+                                if copy_to_clipboard(&sel).is_ok() {
+                                    let n = sel.chars().count();
+                                    app.set_clipboard_notice(format!("✔ Teks terpilih disalin ({} karakter)", n));
+                                }
+                            } else {
+                                app.copy_last_assistant_reply();
+                            }
+                        }
+                        (KeyModifiers::CONTROL, KeyCode::Char('x'))
+                        | (KeyModifiers::CONTROL, KeyCode::Char('n'))
+                        | (KeyModifiers::CONTROL, KeyCode::Char('l')) => {
+                            app.set_clipboard_notice(
+                                "Model/sesi terkunci saat generasi berjalan. Tekan Esc 2x untuk menghentikan.",
+                            );
+                        }
                         (_, KeyCode::Esc) => {
                             let (_, at_matches) = app.get_matching_at_files();
                             if !at_matches.is_empty() || !app.input.is_empty() {
@@ -679,10 +956,15 @@ pub async fn run_tui_with_media(
                                 if let Some(h) = active_task.take() {
                                     h.abort();
                                 }
+                                let recovered = app.sync_session_progress_from_disk();
                                 app.reset_active_generation_state();
                                 app.messages.push(ChatMessageItem {
                                     sender: "Lontar".to_string(),
-                                    text: "· interrupted".to_string(),
+                                    text: if recovered > 0 {
+                                        format!("· interrupted (progres {} langkah tool tersimpan; kirim 'lanjutkan' bila ingin meneruskan)", recovered)
+                                    } else {
+                                        "· interrupted".to_string()
+                                    },
                                     mode_name: app.mode.name().to_string(),
                                     mode_color: app.mode.color(),
                                     model_info: format!("{} {}", app.active_model, app.active_provider),
@@ -696,10 +978,15 @@ pub async fn run_tui_with_media(
                             if let Some(h) = active_task.take() {
                                 h.abort();
                             }
+                            let recovered = app.sync_session_progress_from_disk();
                             app.reset_active_generation_state();
                             app.messages.push(ChatMessageItem {
                                 sender: "Lontar".to_string(),
-                                text: "· interrupted".to_string(),
+                                text: if recovered > 0 {
+                                    format!("· interrupted (progres {} langkah tool tersimpan; kirim 'lanjutkan' bila ingin meneruskan)", recovered)
+                                } else {
+                                    "· interrupted".to_string()
+                                },
                                 mode_name: app.mode.name().to_string(),
                                 mode_color: app.mode.color(),
                                 model_info: format!("{} {}", app.active_model, app.active_provider),
@@ -707,6 +994,18 @@ pub async fn run_tui_with_media(
                                 tokens: None,
                             });
                             app.scroll_to_bottom();
+                        }
+                        (KeyModifiers::CONTROL, KeyCode::Char('r'))
+                        | (KeyModifiers::ALT, KeyCode::Up) => {
+                            if let Some(item) = app.pop_last_queued_for_edit() {
+                                app.set_clipboard_notice(&format!(
+                                    "✎ Antrean dimuat ke input untuk diedit ({} tersisa): {}",
+                                    app.prompt_queue.len(),
+                                    item.display_text.chars().take(40).collect::<String>()
+                                ));
+                            } else {
+                                app.set_clipboard_notice("Antrean prompt kosong.");
+                            }
                         }
                         (KeyModifiers::CONTROL, KeyCode::Char('k')) => {
                             let dropped = app.clear_prompt_queue();
@@ -770,7 +1069,9 @@ pub async fn run_tui_with_media(
                                 let chosen = at_matches[sel].clone();
                                 app.complete_at_file(&chosen);
                             } else {
-                                app.mode = app.mode.next();
+                                app.set_clipboard_notice(
+                                    "Mode terkunci saat generasi berjalan. Tekan Esc 2x untuk menghentikan.",
+                                );
                             }
                         }
                         (_, KeyCode::Up) => {
@@ -795,34 +1096,63 @@ pub async fn run_tui_with_media(
                         }
                         (KeyModifiers::CONTROL, KeyCode::Char('a')) => {
                             app.cursor_position = 0;
+                            if !app.input.is_empty() {
+                                app.input_select_all_armed = true;
+                                if app.input.chars().count() >= 40 {
+                                    app.set_clipboard_notice(
+                                        "Seluruh input dipilih · tekan Backspace/Delete untuk hapus semua",
+                                    );
+                                }
+                            }
                         }
                         (KeyModifiers::CONTROL, KeyCode::Char('e')) => {
+                            app.input_select_all_armed = false;
                             app.cursor_position = app.input_char_len();
                         }
                         (KeyModifiers::CONTROL, KeyCode::Char('w')) => {
-                            app.delete_word_before_cursor();
+                            if app.input_select_all_armed {
+                                app.clear_input();
+                            } else {
+                                app.delete_word_before_cursor();
+                            }
                         }
                         (KeyModifiers::ALT, KeyCode::Left) => {
+                            app.input_select_all_armed = false;
                             app.move_cursor_word_left();
                         }
                         (KeyModifiers::ALT, KeyCode::Right) => {
+                            app.input_select_all_armed = false;
                             app.move_cursor_word_right();
                         }
                         (_, KeyCode::Left) => {
+                            app.input_select_all_armed = false;
                             if app.cursor_position > 0 {
                                 app.cursor_position -= 1;
                             }
                         }
                         (_, KeyCode::Right) => {
+                            app.input_select_all_armed = false;
                             if app.cursor_position < app.input_char_len() {
                                 app.cursor_position += 1;
                             }
                         }
+                        (KeyModifiers::ALT, KeyCode::Backspace)
+                        | (KeyModifiers::CONTROL, KeyCode::Backspace) => {
+                            app.clear_input();
+                        }
                         (_, KeyCode::Backspace) => {
-                            app.delete_char_before_cursor();
+                            if app.input_select_all_armed {
+                                app.clear_input();
+                            } else {
+                                app.delete_char_before_cursor();
+                            }
                         }
                         (_, KeyCode::Delete) => {
-                            app.delete_char_at_cursor();
+                            if app.input_select_all_armed {
+                                app.clear_input();
+                            } else {
+                                app.delete_char_at_cursor();
+                            }
                         }
                         (_, KeyCode::Enter) => {
                             let (_, at_matches) = app.get_matching_at_files();
@@ -837,27 +1167,36 @@ pub async fn run_tui_with_media(
                                 app.input.clear();
                                 app.cursor_position = 0;
                                 app.at_selected_index = 0;
-                                let q_media = std::mem::take(&mut app.pending_media);
-                                app.queued_media.push_back(q_media);
-                                app.prompt_queue.push_back(QueuedPrompt {
-                                    prompt: trimmed.clone(),
-                                    mode: app.mode.name().to_string(),
-                                    artifact_path: None,
-                                    display_text: trimmed.clone(),
-                                });
-                                app.messages.push(ChatMessageItem {
-                                    sender: "System".to_string(),
-                                    text: format!("⏳ Masuk antrean (#{}): {}", app.prompt_queue.len(), trimmed),
-                                    reasoning: None,
-                                    tokens: None,
-                                    mode_name: app.mode.name().to_string(),
-                                    mode_color: app.mode.color(),
-                                    model_info: format!("{} {}", app.active_model, app.active_provider),
-                                });
-                                app.scroll_to_bottom();
+                                if trimmed == "/queue" || trimmed.starts_with("/queue ") {
+                                    app.handle_queue_command(&trimmed);
+                                } else {
+                                    let q_media = std::mem::take(&mut app.pending_media);
+                                    app.queued_media.push_back(q_media);
+                                    app.prompt_queue.push_back(QueuedPrompt {
+                                        prompt: trimmed.clone(),
+                                        mode: app.mode.name().to_string(),
+                                        artifact_path: None,
+                                        display_text: trimmed.clone(),
+                                    });
+                                    app.messages.push(ChatMessageItem {
+                                        sender: "System".to_string(),
+                                        text: format!(
+                                            "⏳ Masuk antrean (#{}): {}  (Ctrl+R atau `/queue edit` untuk ubah)",
+                                            app.prompt_queue.len(),
+                                            trimmed
+                                        ),
+                                        reasoning: None,
+                                        tokens: None,
+                                        mode_name: app.mode.name().to_string(),
+                                        mode_color: app.mode.color(),
+                                        model_info: format!("{} {}", app.active_model, app.active_provider),
+                                    });
+                                    app.scroll_to_bottom();
+                                }
                             }
                         }
                         (_, KeyCode::Char(c)) => {
+                            app.input_select_all_armed = false;
                             if let Some(ch) = resolve_char_with_shift(KeyCode::Char(c), key.modifiers) {
                                 let mut buf = [0u8; 4];
                                 let s = ch.encode_utf8(&mut buf);
@@ -921,6 +1260,27 @@ pub async fn run_tui_with_media(
                                 let item = filtered[app.selected_command_index];
                                 app.show_commands_modal = false;
                                 app.command_search.clear();
+
+                                if app.is_loading
+                                    && matches!(
+                                        item.action,
+                                        "new_session"
+                                            | "model_ui"
+                                            | "session_ui"
+                                            | "mode"
+                                            | "compact_ctx"
+                                            | "mcp_sync"
+                                            | "clear"
+                                            | "undo_file"
+                                            | "edit_last"
+                                            | "retry_last"
+                                    )
+                                {
+                                    app.set_clipboard_notice(
+                                        "Model, mode, dan sesi terkunci saat generasi berjalan. Tekan Esc 2x untuk menghentikan.",
+                                    );
+                                    continue;
+                                }
 
                                 match item.action {
                                     "new_session" => {
@@ -1048,7 +1408,7 @@ pub async fn run_tui_with_media(
                                     "export_keys_hint" => {
                                         app.messages.push(ChatMessageItem {
                                             sender: "System".to_string(),
-                                            text: "Sinkronisasi API & QR Code tanpa login antar CLI, Web Lontar, & Android:\n• Tampilkan QR Code & paket terenkripsi: `/qr <pin_min_4>` atau `/export-keys <pin_min_4> [keys.lontar]`\n• Impor paket dari perangkat lain: `/import-keys <teks_atau_file> <pin> [--replace]`\nAtau lewat terminal: `lontar config export --qr` / `lontar config import keys.lontar`".to_string(),
+                                            text: "Sinkronisasi API & QR Code tanpa login antar CLI, Web Lontar, & Android:\n• Buka kartu QR 260px berisi semua provider & salin token: `/qr <pin_min_4>`\n• Ekspor ke file: `/export-keys <pin_min_4> [keys.lontar]`\n• Impor paket dari perangkat lain: `/import-keys <teks_atau_file> <pin> [--replace]`\nAtau dari terminal: `lontar qr`".to_string(),
                                             mode_name: app.mode.name().to_string(),
                                             mode_color: app.mode.color(),
                                             model_info: format!("{} {}", app.active_model, app.active_provider),
@@ -1105,6 +1465,7 @@ pub async fn run_tui_with_media(
                             app.palette_scroll_offset = 0;
                         }
                         (_, KeyCode::Char(c)) => {
+                            app.input_select_all_armed = false;
                             if let Some(ch) = resolve_char_with_shift(KeyCode::Char(c), key.modifiers) {
                                 app.command_search.push(ch);
                                 app.selected_command_index = 0;
@@ -1242,6 +1603,7 @@ pub async fn run_tui_with_media(
                             app.model_scroll_offset = 0;
                         }
                         (_, KeyCode::Char(c)) => {
+                            app.input_select_all_armed = false;
                             if let Some(ch) = resolve_char_with_shift(KeyCode::Char(c), key.modifiers) {
                                 app.model_search.push(ch);
                                 app.selected_model_index = 0;
@@ -1319,6 +1681,7 @@ pub async fn run_tui_with_media(
                             app.session_scroll_offset = 0;
                         }
                         (_, KeyCode::Char(c)) => {
+                            app.input_select_all_armed = false;
                             if let Some(ch) = resolve_char_with_shift(KeyCode::Char(c), key.modifiers) {
                                 app.session_search.push(ch);
                                 app.selected_session_index = 0;
@@ -1428,6 +1791,7 @@ pub async fn run_tui_with_media(
                             }
                         }
                         (_, KeyCode::Char(c)) => {
+                            app.input_select_all_armed = false;
                             if let Some(ch) = resolve_char_with_shift(KeyCode::Char(c), key.modifiers) {
                                 let byte_idx = super::state::char_to_byte_idx(
                                     &app.connect_api_key_input,
@@ -1682,12 +2046,25 @@ pub async fn run_tui_with_media(
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('a')) => {
                         app.cursor_position = 0;
+                        if !app.input.is_empty() {
+                            app.input_select_all_armed = true;
+                            if app.input.chars().count() >= 40 {
+                                app.set_clipboard_notice(
+                                    "Seluruh input dipilih · tekan Backspace/Delete untuk hapus semua",
+                                );
+                            }
+                        }
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('e')) => {
+                        app.input_select_all_armed = false;
                         app.cursor_position = app.input_char_len();
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('w')) => {
-                        app.delete_word_before_cursor();
+                        if app.input_select_all_armed {
+                            app.clear_input();
+                        } else {
+                            app.delete_word_before_cursor();
+                        }
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('y')) => {
                         let sel = app.extract_selected_chat_text();
@@ -1777,32 +2154,50 @@ pub async fn run_tui_with_media(
                         app.scroll_down(8);
                     }
                     (KeyModifiers::ALT, KeyCode::Left) => {
+                        app.input_select_all_armed = false;
                         app.move_cursor_word_left();
                     }
                     (KeyModifiers::ALT, KeyCode::Right) => {
+                        app.input_select_all_armed = false;
                         app.move_cursor_word_right();
                     }
                     (_, KeyCode::Left) => {
+                        app.input_select_all_armed = false;
                         if app.cursor_position > 0 {
                             app.cursor_position -= 1;
                         }
                     }
                     (_, KeyCode::Right) => {
+                        app.input_select_all_armed = false;
                         if app.cursor_position < app.input_char_len() {
                             app.cursor_position += 1;
                         }
                     }
                     (_, KeyCode::Home) => {
+                        app.input_select_all_armed = false;
                         app.cursor_position = 0;
                     }
                     (_, KeyCode::End) => {
+                        app.input_select_all_armed = false;
                         app.cursor_position = app.input_char_len();
                     }
+                    (KeyModifiers::ALT, KeyCode::Backspace)
+                    | (KeyModifiers::CONTROL, KeyCode::Backspace) => {
+                        app.clear_input();
+                    }
                     (_, KeyCode::Backspace) => {
-                        app.delete_char_before_cursor();
+                        if app.input_select_all_armed {
+                            app.clear_input();
+                        } else {
+                            app.delete_char_before_cursor();
+                        }
                     }
                     (_, KeyCode::Delete) => {
-                        app.delete_char_at_cursor();
+                        if app.input_select_all_armed {
+                            app.clear_input();
+                        } else {
+                            app.delete_char_at_cursor();
+                        }
                     }
                     // Enter submits prompt (with @file completion, slash completion, & '\' line continuation)
                     (_, KeyCode::Enter) => {
@@ -1988,17 +2383,8 @@ pub async fn run_tui_with_media(
                                 }
                             } else if trimmed == "/usage" || trimmed == "/endpoints" {
                                 app.open_usage_modal();
-                            } else if trimmed == "/queue clear" {
-                                let dropped = app.clear_prompt_queue();
-                                app.messages.push(ChatMessageItem {
-                                    sender: "System".to_string(),
-                                    text: format!("🗑 {} prompt dalam antrean dibersihkan.", dropped),
-                                    reasoning: None,
-                                    tokens: None,
-                                    mode_name: app.mode.name().to_string(),
-                                    mode_color: app.mode.color(),
-                                    model_info: format!("{} {}", app.active_model, app.active_provider),
-                                });
+                            } else if trimmed == "/queue" || trimmed.starts_with("/queue ") {
+                                app.handle_queue_command(&trimmed);
                             } else if trimmed == "/skills" || trimmed == "/skill ui" {
                                 app.open_skills_modal();
                             } else if trimmed == "/skill" || trimmed.starts_with("/skill ") {
@@ -2359,6 +2745,121 @@ pub async fn run_tui_with_media(
                                     });
                                 }
                                 app.scroll_to_bottom();
+                            } else if trimmed == "/notify" || trimmed.starts_with("/notify ") {
+                                let arg = trimmed.trim_start_matches("/notify").trim().to_ascii_lowercase();
+                                if arg == "test" || arg.starts_with("test ") {
+                                    let sub = arg.strip_prefix("test").unwrap_or("").trim();
+                                    let label = match sub {
+                                        "failover" => {
+                                            send_failover_notification(
+                                                "Uji Failover",
+                                                "Nada pivot Lontar ↻ aktif saat perpindahan provider.",
+                                            );
+                                            "↻ Memutar nada failover kustom Lontar dan mengirim notifikasi uji."
+                                        }
+                                        "error" => {
+                                            send_error_notification(
+                                                "Uji Error",
+                                                "Nada peringatan Lontar ✖ aktif saat terjadi error / teks merah.",
+                                            );
+                                            "✖ Memutar nada error kustom Lontar dan mengirim notifikasi uji."
+                                        }
+                                        _ => {
+                                            send_completion_notification(
+                                                "Uji Notifikasi",
+                                                "Chime pentatonik Lontar ✦ aktif (coba juga `/notify test failover` & `/notify test error`).",
+                                            );
+                                            "✦ Memutar chime selesai kustom Lontar (coba juga `/notify test failover` atau `/notify test error`)."
+                                        }
+                                    };
+                                    app.messages.push(ChatMessageItem {
+                                        sender: "System".to_string(),
+                                        text: label.to_string(),
+                                        mode_name: app.mode.name().to_string(),
+                                        mode_color: app.mode.color(),
+                                        model_info: format!("{} {}", app.active_model, app.active_provider),
+                                        reasoning: None,
+                                        tokens: None,
+                                    });
+                                    app.scroll_to_bottom();
+                                    continue;
+                                }
+                                let next_val = match arg.as_str() {
+                                    "on" | "true" | "1" | "yes" => true,
+                                    "off" | "false" | "0" | "no" => false,
+                                    _ => !app.agent.config.notify_on_complete,
+                                };
+                                app.agent.config.notify_on_complete = next_val;
+                                let _ = app.agent.config.save();
+                                let status = if next_val { "AKTIF" } else { "NONAKTIF" };
+                                app.messages.push(ChatMessageItem {
+                                    sender: "System".to_string(),
+                                    text: format!("✦ Notifikasi kustom Lontar (selesai, failover, error): **{}** (gunakan `/notify on`, `/notify off`, `/notify test [failover|error]`).", status),
+                                    mode_name: app.mode.name().to_string(),
+                                    mode_color: app.mode.color(),
+                                    model_info: format!("{} {}", app.active_model, app.active_provider),
+                                    reasoning: None,
+                                    tokens: None,
+                                });
+                                app.scroll_to_bottom();
+                            } else if trimmed == "/failover" || trimmed.starts_with("/failover ") {
+                                let arg = trimmed.trim_start_matches("/failover").trim().to_ascii_lowercase();
+                                let next_val = match arg.as_str() {
+                                    "on" | "true" | "1" | "yes" => true,
+                                    "off" | "false" | "0" | "no" => false,
+                                    _ => !app.agent.config.auto_failover,
+                                };
+                                app.agent.config.auto_failover = next_val;
+                                let _ = app.agent.config.save();
+                                let active_p = app.active_provider.clone();
+                                let active_m = app.active_model.clone();
+                                app.agent.update_provider(&active_p, Some(&active_m));
+                                let status = if next_val { "AKTIF" } else { "NONAKTIF (kunci di provider aktif)" };
+                                app.messages.push(ChatMessageItem {
+                                    sender: "System".to_string(),
+                                    text: format!(
+                                        "↻ Auto-failover: **{}** (gunakan `/failover on` atau `/failover off`).",
+                                        status
+                                    ),
+                                    mode_name: app.mode.name().to_string(),
+                                    mode_color: app.mode.color(),
+                                    model_info: format!("{} {}", app.active_model, app.active_provider),
+                                    reasoning: None,
+                                    tokens: None,
+                                });
+                                app.scroll_to_bottom();
+                            } else if trimmed == "/remember" || trimmed.starts_with("/remember ") {
+                                let fact = trimmed.trim_start_matches("/remember").trim();
+                                let mem_path = Config::config_dir().join("memory.md");
+                                let msg = if fact.is_empty() {
+                                    let existing = fs::read_to_string(&mem_path).unwrap_or_default();
+                                    if existing.trim().is_empty() {
+                                        format!("Memori persisten masih kosong (`{}`).\nGunakan `/remember <preferensi atau fakta proyek>` untuk menyimpan memori lintas sesi.", mem_path.display())
+                                    } else {
+                                        format!("Memori persisten aktif (`{}`):\n\n{}", mem_path.display(), existing.trim())
+                                    }
+                                } else {
+                                    let _ = fs::create_dir_all(Config::config_dir());
+                                    let mut existing = fs::read_to_string(&mem_path).unwrap_or_default();
+                                    if !existing.is_empty() && !existing.ends_with('\n') {
+                                        existing.push('\n');
+                                    }
+                                    existing.push_str(&format!("- {}\n", fact));
+                                    match fs::write(&mem_path, existing) {
+                                        Ok(_) => format!("✔ Disimpan ke memori persisten (`{}`): {}", mem_path.display(), fact),
+                                        Err(e) => format!("✖ Gagal menyimpan memori: {}", e),
+                                    }
+                                };
+                                app.messages.push(ChatMessageItem {
+                                    sender: "System".to_string(),
+                                    text: msg,
+                                    mode_name: app.mode.name().to_string(),
+                                    mode_color: app.mode.color(),
+                                    model_info: format!("{} {}", app.active_model, app.active_provider),
+                                    reasoning: None,
+                                    tokens: None,
+                                });
+                                app.scroll_to_bottom();
                             } else if trimmed == "/export-keys"
                                 || trimmed.starts_with("/export-keys ")
                                 || trimmed == "/qr"
@@ -2373,7 +2874,7 @@ pub async fn run_tui_with_media(
                                 let (sender, text) = if parts.is_empty() {
                                     (
                                         "System".to_string(),
-                                        "Format: `/qr <pin_min_4> [active]` atau `/export-keys <pin_min_4> [path_file.lontar]`\nContoh: `/qr 2468` atau `/qr 2468 active` (QR paling kecil, hanya provider aktif).".to_string(),
+                                        "Format: `/qr <pin_min_4>` atau `/export-keys <pin_min_4> [path_file.lontar]`\nContoh: `/qr 2468` (langsung mengekspor semua provider & membuka kartu QR 260px di browser).".to_string(),
                                     )
                                 } else {
                                     let pin = parts[0];
@@ -2394,19 +2895,43 @@ pub async fn run_tui_with_media(
                                             let file_note = out_path
                                                 .map(|p| format!("\n• Tersimpan di file: `{}`", p.display()))
                                                 .unwrap_or_default();
-                                            let scope_note = if only_active { "hanya provider aktif" } else { "kompresi ringkas lontar1z." };
+                                            let scope_note = if only_active { "hanya provider aktif" } else { "semua provider · lontar1z." };
+                                            let mut browser_note = String::new();
+                                            if let Ok(html) = render_qr_html_card(
+                                                &qr_payload,
+                                                "Pindai QR ini dari kamera Lontar Android (Impor -> Pindai QR) lalu masukkan PIN yang sama.",
+                                            ) {
+                                                let html_path = std::env::temp_dir().join("lontar-sync-qr.html");
+                                                if fs::write(&html_path, html).is_ok() {
+                                                    #[cfg(unix)]
+                                                    {
+                                                        use std::os::unix::fs::PermissionsExt;
+                                                        let _ = fs::set_permissions(
+                                                            &html_path,
+                                                            fs::Permissions::from_mode(0o600),
+                                                        );
+                                                    }
+                                                    let file_url = format!("file://{}", html_path.display());
+                                                    let opened = open_url_in_browser(&file_url).is_ok();
+                                                    if opened {
+                                                        browser_note = "\n• Kartu QR **260×260 px** sudah dibuka otomatis di browser (siap scan tanpa resize terminal).".to_string();
+                                                    } else {
+                                                        browser_note = format!("\n• Kartu QR tersimpan di `{}` (buka di browser untuk pindai).", html_path.display());
+                                                    }
+                                                }
+                                            }
                                             let qr_block = match render_qr_unicode(&qr_payload) {
                                                 Ok(qr) => format!(
                                                     "\n\n**QR Code ({}):**\n```qr\n{}\n```",
                                                     scope_note, qr
                                                 ),
-                                                Err(_) => "\n• (Paket terlalu panjang untuk QR; gunakan `/qr <pin> active` atau file `.lontar`.)".to_string(),
+                                                Err(_) => "\n• (Paket terlalu panjang untuk QR teks; gunakan kartu QR di browser atau file `.lontar`.)".to_string(),
                                             };
                                             (
                                                 "System".to_string(),
                                                 format!(
-                                                    "✔ Paket kunci berhasil dibuat & disalin ke clipboard!{}\n\n`{}`{}\n\n💡 Pindai QR ini dari Lontar Android + masukkan PIN yang sama. Gunakan `/qr {} active` untuk QR lebih kecil.",
-                                                    file_note, bundle, qr_block, pin
+                                                    "✔ Paket kunci berhasil dibuat & disalin ke clipboard!{}{}\n\n`{}`{}\n\n💡 Pindai kartu QR 260×260 px dari Lontar Android + masukkan PIN yang sama.",
+                                                    file_note, browser_note, bundle, qr_block
                                                 ),
                                             )
                                         }

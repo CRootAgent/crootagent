@@ -23,7 +23,12 @@ pub async fn handle_study_guide_command(args: &StudyGuideArgs, cli: &Cli, config
         let _ = DocumentEngine::ingest_file(&db, &session.id, file_path)?;
     }
 
-    let grounded_context = DocumentEngine::retrieve_context(&db, &session.id, &args.topic, 6)?;
+    let eff_cw = config.effective_context_window(
+        cli.provider.as_deref().unwrap_or(&config.default_provider),
+        cli.model.as_deref().unwrap_or(""),
+    );
+    let max_chunks = if eff_cw >= 200_000 { 16 } else if eff_cw >= 64_000 { 10 } else { 6 };
+    let grounded_context = DocumentEngine::retrieve_context(&db, &session.id, &args.topic, max_chunks)?;
     let prompt = DocumentEngine::build_study_guide_prompt(&args.topic, &grounded_context);
 
     let provider_name = cli.provider.as_deref().unwrap_or(&config.default_provider);
@@ -49,7 +54,12 @@ pub async fn handle_prd_command(args: &PrdArgs, cli: &Cli, config: &Config) -> R
         let _ = DocumentEngine::ingest_file(&db, &session.id, file_path)?;
     }
 
-    let grounded_context = DocumentEngine::retrieve_context(&db, &session.id, &args.idea, 6)?;
+    let eff_cw = config.effective_context_window(
+        cli.provider.as_deref().unwrap_or(&config.default_provider),
+        cli.model.as_deref().unwrap_or(""),
+    );
+    let max_chunks = if eff_cw >= 200_000 { 16 } else if eff_cw >= 64_000 { 10 } else { 6 };
+    let grounded_context = DocumentEngine::retrieve_context(&db, &session.id, &args.idea, max_chunks)?;
     let prompt = DocumentEngine::build_prd_prompt(&args.idea, &grounded_context);
 
     let provider_name = cli.provider.as_deref().unwrap_or(&config.default_provider);
@@ -69,8 +79,21 @@ pub async fn handle_prd_command(args: &PrdArgs, cli: &Cli, config: &Config) -> R
 pub async fn handle_tasklist_command(args: &TasklistArgs, cli: &Cli, config: &Config) -> Result<()> {
     let mut session = get_or_create_session(cli, config)?;
 
-    let source_content = if Path::new(&args.source).exists() {
-        fs::read_to_string(&args.source)?
+    let source_path = Path::new(&args.source);
+    let source_content = if source_path.exists() {
+        let ext = source_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            ext.as_str(),
+            "pdf" | "docx" | "pptx" | "xlsx" | "epub" | "doc" | "xls" | "zip" | "rar"
+        ) {
+            DocumentEngine::extract_text(source_path, &ext)?
+        } else {
+            fs::read_to_string(source_path)?
+        }
     } else {
         args.source.clone()
     };

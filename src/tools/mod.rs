@@ -1,3 +1,4 @@
+pub mod document_search;
 pub mod edit_file;
 pub mod find_files;
 pub mod grep_search;
@@ -17,6 +18,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub use document_search::DocumentSearchTool;
 pub use edit_file::EditFileTool;
 pub use find_files::FindFilesTool;
 pub use grep_search::GrepSearchTool;
@@ -69,6 +71,7 @@ impl Default for ToolRegistry {
         registry.register(Arc::new(MediaProcessTool));
         registry.register(Arc::new(MediaGenerateTool));
         registry.register(Arc::new(RepoOutlineTool));
+        registry.register(Arc::new(DocumentSearchTool));
         registry
     }
 }
@@ -144,6 +147,41 @@ impl ToolRegistry {
         let mut defs: Vec<ToolDefinition> = self
             .tools
             .values()
+            .map(|t| ToolDefinition {
+                name: t.name().to_string(),
+                description: t.description().to_string(),
+                parameters: t.parameters(),
+            })
+            .collect();
+        defs.sort_by(|a, b| a.name.cmp(&b.name));
+        defs
+    }
+
+    /// Context-aware tool list: omit media/document schemas when unused to cut per-turn token overhead.
+    pub fn definitions_for_context(
+        &self,
+        allow_destructive: bool,
+        include_docs: bool,
+        include_media: bool,
+    ) -> Vec<ToolDefinition> {
+        let mut defs: Vec<ToolDefinition> = self
+            .tools
+            .values()
+            .filter(|t| {
+                if !allow_destructive && t.is_destructive() {
+                    return false;
+                }
+                let name = t.name();
+                if !include_docs && name == "document_search" {
+                    return false;
+                }
+                if !include_media
+                    && matches!(name, "media_inspect" | "media_process" | "media_generate")
+                {
+                    return false;
+                }
+                true
+            })
             .map(|t| ToolDefinition {
                 name: t.name().to_string(),
                 description: t.description().to_string(),

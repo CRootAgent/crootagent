@@ -92,3 +92,30 @@ fn test_session_placeholder_and_title_summarization() {
     assert!(sys_prompt.contains("Jangan asal membuat asumsi"));
     assert!(sys_prompt.contains("opsi pilihan bernomor"));
 }
+
+#[test]
+fn test_session_store_save_updates_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("LONTAR_CONFIG_DIR", dir.path());
+
+    let old_ts = chrono::Utc::now() - chrono::Duration::hours(5);
+    let sess = Session {
+        id: "sess-updated-at-check".to_string(),
+        name: "Sesi Timestamp".to_string(),
+        provider: "groq".to_string(),
+        model: "llama-3.3-70b-versatile".to_string(),
+        pinned: false,
+        created_at: old_ts,
+        updated_at: old_ts,
+        messages: vec![ChatMessage::user("Halo")],
+    };
+    SessionStore::save(&sess).expect("save failed");
+    let loaded = SessionStore::load("sess-updated-at-check").expect("load failed");
+    assert!(
+        loaded.updated_at > old_ts,
+        "Expected updated_at ({}) to advance past old timestamp ({})",
+        loaded.updated_at,
+        old_ts
+    );
+    std::env::remove_var("LONTAR_CONFIG_DIR");
+}

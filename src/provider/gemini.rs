@@ -219,6 +219,7 @@ pub struct GeminiProvider {
     api_key: String,
     model: String,
     base_url: String,
+    temperature: Option<f32>,
     client: Client,
 }
 
@@ -228,8 +229,14 @@ impl GeminiProvider {
             api_key,
             model,
             base_url,
-            client: Client::builder().build().unwrap_or_default(),
+            temperature: None,
+            client: super::shared_http_client().clone(),
         }
+    }
+
+    pub fn with_temperature(mut self, temperature: Option<f32>) -> Self {
+        self.temperature = temperature;
+        self
     }
 }
 
@@ -240,6 +247,7 @@ pub struct GeminiStreamAcc {
     tool_calls: Vec<ToolCall>,
     finish_reason: Option<String>,
     usage: Option<TokenUsage>,
+    progress_events: usize,
 }
 
 impl GeminiStreamAcc {
@@ -251,7 +259,12 @@ impl GeminiStreamAcc {
             tool_calls: Vec::new(),
             finish_reason: None,
             usage: None,
+            progress_events: 0,
         }
+    }
+
+    pub fn progress_events(&self) -> usize {
+        self.progress_events
     }
 
     pub fn apply_sse_data(
@@ -263,8 +276,10 @@ impl GeminiStreamAcc {
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
         }
-        let val: Value = serde_json::from_str(trimmed)
-            .with_context(|| format!("Gagal parse frame SSE Gemini: {}", trimmed))?;
+        let val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => return Ok(()), // Ignore non-JSON keepalive SSE comments/frames
+        };
         if let Some(err) = val.get("error") {
             anyhow::bail!("Stream error Gemini: {}", err);
         }
@@ -275,12 +290,16 @@ impl GeminiStreamAcc {
             if let Some(fr) = candidate.get("finishReason").and_then(|v| v.as_str()) {
                 if !fr.is_empty() {
                     self.finish_reason = Some(fr.to_string());
+                    self.progress_events += 1;
                 }
             }
             if let Some(parts) = candidate.pointer("/content/parts").and_then(|v| v.as_array()) {
                 for part in parts {
                     let is_thought = part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
                     if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                        if !t.is_empty() {
+                            self.progress_events += 1;
+                        }
                         if is_thought {
                             self.thought.push_str(t);
                             if let Some(cb) = on_delta {
@@ -296,6 +315,7 @@ impl GeminiStreamAcc {
                     if let Some(fcall) = part.get("functionCall") {
                         let name = fcall.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         if !name.is_empty() {
+                            self.progress_events += 1;
                             let args = fcall.get("args").unwrap_or(&json!({})).to_string();
                             let id = format!("call_{}", &Uuid::new_v4().to_string()[..8]);
                             self.tool_calls.push(ToolCall {
@@ -419,16 +439,16 @@ impl GeminiProvider {
         messages: &[ChatMessage],
         tools: &[ToolDefinition],
     ) -> Result<Value> {
-        let mut system_instruction = None;
+        let mut system_parts: Vec<Value> = Vec::new();
         let mut contents = Vec::new();
         let mut call_id_to_name: HashMap<String, String> = HashMap::new();
 
         for msg in messages {
             if msg.role == "system" {
                 if let Some(c) = &msg.content {
-                    system_instruction = Some(json!({
-                        "parts": [{ "text": c }]
-                    }));
+                    if !c.trim().is_empty() {
+                        system_parts.push(json!({ "text": c }));
+                    }
                 }
                 continue;
             }
@@ -518,8 +538,10 @@ impl GeminiProvider {
             "contents": contents,
         });
 
-        if let Some(sys) = system_instruction {
-            body["systemInstruction"] = sys;
+        if !system_parts.is_empty() {
+            body["systemInstruction"] = json!({
+                "parts": system_parts
+            });
         }
 
         if !tools.is_empty() {
@@ -538,6 +560,12 @@ impl GeminiProvider {
             }]);
         }
 
+        super::apply_gemini_reasoning_effort(
+            &mut body,
+            &self.model,
+            super::active_reasoning_effort(),
+        );
+        super::apply_gemini_temperature(&mut body, self.temperature);
         Ok(body)
     }
 }
@@ -564,21 +592,26 @@ impl LlmProvider for GeminiProvider {
         );
         let body = self.build_request_body(messages, tools).await?;
 
-        let res = self
-            .client
-            .post(&url)
-            .header("x-goog-api-key", &self.api_key)
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| anyhow!("Gagal memanggil API Google Gemini di {}: {}", self.base_url, e.without_url()))?;
+        let res = super::send_with_ttfb_timeout(
+            self.client
+                .post(&url)
+                .header("x-goog-api-key", &self.api_key)
+                .header("Content-Type", "application/json")
+                .json(&body),
+            "gemini",
+            &self.base_url,
+        )
+        .await?;
 
         let status = res.status();
-        let res_text = res.text().await.unwrap_or_default();
+        let headers = res.headers().clone();
+        let res_text = super::read_response_text_guarded(res, "gemini").await?;
 
         if !status.is_success() {
-            anyhow::bail!("Error dari Google Gemini API (HTTP {}): {}", status, res_text);
+            anyhow::bail!(
+                "{}",
+                super::format_provider_http_error("Google Gemini API", status, &headers, &res_text)
+            );
         }
 
         let res_json: Value = serde_json::from_str(&res_text)
@@ -599,20 +632,25 @@ impl LlmProvider for GeminiProvider {
         );
         let body = self.build_request_body(messages, tools).await?;
 
-        let mut res = self
-            .client
-            .post(&url)
-            .header("x-goog-api-key", &self.api_key)
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| anyhow!("Gagal memanggil API Google Gemini di {}: {}", self.base_url, e.without_url()))?;
+        let mut res = super::send_with_ttfb_timeout(
+            self.client
+                .post(&url)
+                .header("x-goog-api-key", &self.api_key)
+                .header("Content-Type", "application/json")
+                .json(&body),
+            "gemini",
+            &self.base_url,
+        )
+        .await?;
 
         let status = res.status();
         if !status.is_success() {
+            let headers = res.headers().clone();
             let res_text = res.text().await.unwrap_or_default();
-            anyhow::bail!("Error dari Google Gemini API (HTTP {}): {}", status, res_text);
+            anyhow::bail!(
+                "{}",
+                super::format_provider_http_error("Google Gemini API", status, &headers, &res_text)
+            );
         }
 
         let is_sse = res
@@ -623,7 +661,7 @@ impl LlmProvider for GeminiProvider {
             .unwrap_or(false);
 
         if !is_sse {
-            let res_text = res.text().await.unwrap_or_default();
+            let res_text = super::read_response_text_guarded(res, "gemini").await?;
             let res_json: Value = serde_json::from_str(&res_text)
                 .with_context(|| "Gagal parse respons JSON dari Gemini")?;
             let resp = parse_gemini_json_response(&self.model, &res_json)?;
@@ -640,10 +678,25 @@ impl LlmProvider for GeminiProvider {
 
         let mut reader = SseLineReader::default();
         let mut acc = GeminiStreamAcc::new(self.model.clone());
-        while let Some(chunk) = res.chunk().await? {
+        let stream_started = tokio::time::Instant::now();
+        let mut last_data_at = stream_started;
+        while let Some(chunk) = super::next_sse_chunk_guarded(
+            &mut res,
+            "gemini",
+            stream_started,
+            last_data_at,
+            super::PROVIDER_STREAM_IDLE_TIMEOUT,
+            super::PROVIDER_STREAM_MAX_DURATION,
+        )
+        .await?
+        {
             for line in reader.push_bytes(&chunk) {
                 if let Some(data) = line.strip_prefix("data:") {
+                    let prev_progress = acc.progress_events();
                     acc.apply_sse_data(data, on_delta)?;
+                    if acc.progress_events() > prev_progress {
+                        last_data_at = tokio::time::Instant::now();
+                    }
                 }
             }
         }

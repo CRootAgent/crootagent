@@ -72,8 +72,8 @@ impl Tool for ListDirTool {
                 let file_name = entry.file_name();
                 let name_str = file_name.to_string_lossy();
 
-                // Skip common noise
-                if name_str.starts_with(".git") || name_str == "target" || name_str == "node_modules" {
+                // Skip noisy internal dirs, but keep `.github/` visible for CI/workflow inspection
+                if name_str == ".git" || name_str == "target" || name_str == "node_modules" {
                     continue;
                 }
 

@@ -211,3 +211,115 @@ fn test_extract_docx_deflated_paragraphs_tables_and_entities() {
     assert!(text.contains("Ryu | Protagonis"));
     assert!(!text.contains("HYPERLINK"));
 }
+
+#[test]
+fn test_extract_pptx_xlsx_epub_and_safe_zip_guardrails() {
+    let dir = tempdir().unwrap();
+
+    // PPTX
+    let pptx = build_test_zip(&[
+        ("ppt/slides/slide1.xml", b"<p:sld><a:t>Judul Presentasi</a:t><a:t>Lontar v4.2</a:t></p:sld>", true),
+        ("ppt/slides/slide2.xml", b"<p:sld><a:t>Arsitektur Lokal</a:t></p:sld>", true),
+    ]);
+    let pptx_path = dir.path().join("deck.pptx");
+    std::fs::write(&pptx_path, pptx).unwrap();
+    let pptx_text = DocumentEngine::extract_text(&pptx_path, "pptx").unwrap();
+    assert!(pptx_text.contains("[Slide 1]"));
+    assert!(pptx_text.contains("Judul Presentasi"));
+    assert!(pptx_text.contains("[Slide 2]"));
+    assert!(pptx_text.contains("Arsitektur Lokal"));
+
+    // XLSX
+    let xlsx = build_test_zip(&[
+        ("xl/sharedStrings.xml", b"<sst><si><t>Modul</t></si><si><t>Coverage</t></si><si><t>db.rs</t></si></sst>", true),
+        ("xl/worksheets/sheet1.xml", b"<worksheet><sheetData><row><c t=\"s\"><v>0</v></c><c t=\"s\"><v>1</v></c></row><row><c t=\"s\"><v>2</v></c><c><v>93.1</v></c></row></sheetData></worksheet>", true),
+    ]);
+    let xlsx_path = dir.path().join("metrics.xlsx");
+    std::fs::write(&xlsx_path, xlsx).unwrap();
+    let xlsx_text = DocumentEngine::extract_text(&xlsx_path, "xlsx").unwrap();
+    assert!(xlsx_text.contains("[Sheet 1]"));
+    assert!(xlsx_text.contains("Modul\tCoverage"));
+    assert!(xlsx_text.contains("db.rs\t93.1"));
+
+    // EPUB
+    let epub = build_test_zip(&[
+        ("OEBPS/ch1.xhtml", b"<html><body><h1>Bab Pertama</h1><p>Naskah Lontar Digital.</p><script>alert(1)</script></body></html>", true),
+    ]);
+    let epub_path = dir.path().join("book.epub");
+    std::fs::write(&epub_path, epub).unwrap();
+    let epub_text = DocumentEngine::extract_text(&epub_path, "epub").unwrap();
+    assert!(epub_text.contains("[Bab 1]"));
+    assert!(epub_text.contains("Naskah Lontar Digital."));
+    assert!(!epub_text.contains("alert(1)"));
+
+    // Safe ZIP with sensitive & traversal entries blocked
+    let safe_zip = build_test_zip(&[
+        ("docs/catatan.txt", b"Catatan penting proyek Lontar.", true),
+        (".env", b"SECRET_KEY=should_never_leak", false),
+        ("../outside.txt", b"traversal_should_block", false),
+        ("bin/app.exe", b"\x00\x01\x02binary", false),
+    ]);
+    let zip_path = dir.path().join("paket.zip");
+    std::fs::write(&zip_path, safe_zip).unwrap();
+    let zip_text = DocumentEngine::extract_text(&zip_path, "zip").unwrap();
+    assert!(zip_text.contains("Catatan penting proyek Lontar."));
+    assert!(!zip_text.contains("should_never_leak"));
+    assert!(!zip_text.contains("traversal_should_block"));
+    assert!(zip_text.contains("diblokir"));
+}
+
+#[test]
+fn test_epub_spine_order_pptx_speaker_notes_and_xlsx_empty_cells() {
+    // 1. EPUB OPF <spine> puts z_prologue before a_epilogue despite alphabetical filenames
+    let container_xml = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+    let opf_xml = br#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf">
+  <manifest>
+    <item id="ep" href="text/a_epilogue.xhtml" media-type="application/xhtml+xml"/>
+    <item id="pr" href="text/z_prologue.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="pr"/>
+    <itemref idref="ep"/>
+  </spine>
+</package>"#;
+    let epub = build_test_zip(&[
+        ("META-INF/container.xml", container_xml, true),
+        ("OEBPS/content.opf", opf_xml, true),
+        ("OEBPS/text/a_epilogue.xhtml", b"<html><body><p>Penutup Cerita.</p></body></html>", true),
+        ("OEBPS/text/z_prologue.xhtml", b"<html><body><p>Pembuka Naskah.</p></body></html>", true),
+    ]);
+    let epub_text = DocumentEngine::extract_epub_text(&epub).unwrap();
+    let pos_open = epub_text.find("Pembuka Naskah.").expect("missing prologue");
+    let pos_close = epub_text.find("Penutup Cerita.").expect("missing epilogue");
+    assert!(pos_open < pos_close, "EPUB must follow OPF <spine> order:\n{}", epub_text);
+
+    // 2. PPTX speaker notes via .rels mapping + stripping slide number fields
+    let slide1_rels = br#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide7.xml"/>
+</Relationships>"#;
+    let notes7 = br#"<p:notes><p:txBody><a:p><a:r><a:t>Tekankan angka hemat RAM 78% saat demo.</a:t></a:r></a:p><a:p><p:fld type="slidenum"><a:t>1</a:t></p:fld></a:p></p:txBody></p:notes>"#;
+    let pptx = build_test_zip(&[
+        ("ppt/slides/slide1.xml", b"<p:sld><a:t>Benchmark Memori</a:t></p:sld>", true),
+        ("ppt/slides/_rels/slide1.xml.rels", slide1_rels, true),
+        ("ppt/notesSlides/notesSlide7.xml", notes7, true),
+    ]);
+    let pptx_text = DocumentEngine::extract_pptx_text(&pptx).unwrap();
+    assert!(pptx_text.contains("Benchmark Memori"));
+    assert!(pptx_text.contains("[Catatan Pembicara]: Tekankan angka hemat RAM 78% saat demo."));
+
+    // 3. XLSX preserves empty columns (r="A1", r="C1") and joins multi-<t> inline runs
+    let xlsx = build_test_zip(&[
+        ("xl/sharedStrings.xml", b"<sst><si><t>Alpha</t></si><si><t>Gamma</t></si></sst>", true),
+        ("xl/worksheets/sheet1.xml", b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"C1\" t=\"s\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><r><t>Halo </t></r><r><t>Lontar</t></r></is></c><c r=\"B2\"><v>42</v></c></row></sheetData></worksheet>", true),
+    ]);
+    let xlsx_text = DocumentEngine::extract_xlsx_text(&xlsx).unwrap();
+    assert!(xlsx_text.contains("Alpha\t\tGamma"), "Expected aligned empty column:\n{}", xlsx_text);
+    assert!(xlsx_text.contains("Halo Lontar\t42"), "Expected joined inline runs:\n{}", xlsx_text);
+}

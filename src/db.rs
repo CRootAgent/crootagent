@@ -75,6 +75,27 @@ pub struct DbMediaAsset {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DbUsageSummary {
+    pub provider: String,
+    pub model: String,
+    pub requests: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub total_tokens: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DbMessage {
+    pub id: i64,
+    pub session_id: String,
+    pub role: String,
+    pub content: String,
+    pub model: String,
+    pub mode: String,
+    pub created_at: String,
+}
+
 pub struct Database {
     conn: Connection,
 }
@@ -89,7 +110,13 @@ impl Database {
 
     pub fn open(path: PathBuf) -> Result<Self> {
         let conn = Connection::open(path)?;
-        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA foreign_keys = ON;",
+        );
         let db = Self { conn };
         db.init_schema()?;
         db.seed_free_providers()?;
@@ -172,9 +199,35 @@ impl Database {
                 created_at TEXT NOT NULL,
                 FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS token_usage_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL,
+                completion_tokens INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                model TEXT NOT NULL DEFAULT '',
+                mode TEXT NOT NULL DEFAULT 'chat',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            );
             "#,
         )?;
         self.ensure_documents_file_hash_column()?;
+        let _ = self.conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS document_chunks_fts USING fts5(content, document_id UNINDEXED, chunk_index UNINDEXED, session_id UNINDEXED);",
+        );
+        let _ = self.conn.execute_batch("PRAGMA user_version = 2;");
         Ok(())
     }
 
@@ -207,7 +260,7 @@ impl Database {
         if count == 0 {
             let defaults = [
                 ("groq", "Groq Cloud", 1, "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", 1),
-                ("gemini", "Google Gemini", 1, "https://generativelanguage.googleapis.com", "gemini-1.5-flash", 2),
+                ("gemini", "Google Gemini", 1, "https://generativelanguage.googleapis.com", "gemini-3.5-flash-lite", 2),
                 ("openrouter", "OpenRouter Free", 1, "https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct:free", 3),
                 ("deepseek", "DeepSeek", 1, "https://api.deepseek.com/v1", "deepseek-chat", 4),
                 ("github", "GitHub Models (Free Tier)", 1, "https://models.inference.ai.azure.com", "gpt-4o-mini", 5),
@@ -361,6 +414,11 @@ impl Database {
                     chunk.token_estimate
                 ],
             )?;
+            let _ = self.conn.execute(
+                "INSERT INTO document_chunks_fts (content, document_id, chunk_index, session_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![chunk.content, doc.id, chunk.chunk_index, doc.session_id],
+            );
         }
         Ok(())
     }
@@ -434,6 +492,10 @@ impl Database {
             .cloned();
 
         if let Some(doc) = target_doc {
+            let _ = self.conn.execute(
+                "DELETE FROM document_chunks_fts WHERE document_id = ?1",
+                params![doc.id],
+            );
             self.conn.execute("DELETE FROM document_chunks WHERE document_id = ?1", params![doc.id])?;
             let affected = self.conn.execute("DELETE FROM documents WHERE id = ?1", params![doc.id])?;
             Ok(affected > 0)
@@ -467,6 +529,10 @@ impl Database {
     pub fn clear_session_documents(&self, session_id: &str) -> Result<()> {
         let docs = self.list_documents(session_id)?;
         for doc in docs {
+            let _ = self.conn.execute(
+                "DELETE FROM document_chunks_fts WHERE document_id = ?1",
+                params![doc.id],
+            );
             self.conn.execute("DELETE FROM document_chunks WHERE document_id = ?1", params![doc.id])?;
         }
         self.conn.execute("DELETE FROM documents WHERE session_id = ?1", params![session_id])?;
@@ -595,5 +661,147 @@ impl Database {
     pub fn clear_session_media(&self, session_id: &str) -> Result<()> {
         self.conn.execute("DELETE FROM media_assets WHERE session_id = ?1", params![session_id])?;
         Ok(())
+    }
+
+    // --- Token Usage Tracking ---
+    pub fn record_token_usage(
+        &self,
+        session_id: &str,
+        provider: &str,
+        model: &str,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        total_tokens: i64,
+        created_at: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO token_usage_logs (session_id, provider, model, prompt_tokens, completion_tokens, total_tokens, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                session_id,
+                provider,
+                model,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_token_usage_summary(&self) -> Result<Vec<DbUsageSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT provider, model, COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0)
+             FROM token_usage_logs
+             GROUP BY provider, model
+             ORDER BY SUM(total_tokens) DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DbUsageSummary {
+                provider: row.get(0)?,
+                model: row.get(1)?,
+                requests: row.get(2)?,
+                prompt_tokens: row.get(3)?,
+                completion_tokens: row.get(4)?,
+                total_tokens: row.get(5)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    // --- Schema Version, Messages CRUD & FTS5 RAG Search ---
+    pub fn schema_version(&self) -> Result<i64> {
+        let v: i64 = self.conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        Ok(v)
+    }
+
+    pub fn append_message(
+        &self,
+        session_id: &str,
+        role: &str,
+        content: &str,
+        model: &str,
+        mode: &str,
+        created_at: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO messages (session_id, role, content, model, mode, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![session_id, role, content, model, mode, created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_messages(&self, session_id: &str) -> Result<Vec<DbMessage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, role, content, model, mode, created_at
+             FROM messages WHERE session_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok(DbMessage {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                role: row.get(2)?,
+                content: row.get(3)?,
+                model: row.get(4)?,
+                mode: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    /// Search document chunks using SQLite FTS5 BM25 ranking.
+    /// Returns `(abs_score, file_path, chunk_index, content)`.
+    pub fn search_chunks_fts(
+        &self,
+        session_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(f64, String, i64, String)>> {
+        let terms: Vec<String> = query
+            .to_lowercase()
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+            .filter(|w| w.len() >= 2 || matches!(w.as_str(), "c" | "r"))
+            .collect();
+        if terms.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let match_expr = terms
+            .iter()
+            .map(|t| format!("\"{}\"", t.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let mut stmt = self.conn.prepare(
+            "SELECT -bm25(document_chunks_fts) AS score, d.file_path, f.chunk_index, f.content
+             FROM document_chunks_fts f
+             JOIN documents d ON d.id = f.document_id
+             WHERE f.session_id = ?1 AND document_chunks_fts MATCH ?2
+             ORDER BY bm25(document_chunks_fts) ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![session_id, match_expr, limit as i64], |row| {
+            Ok((
+                row.get::<_, f64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 }

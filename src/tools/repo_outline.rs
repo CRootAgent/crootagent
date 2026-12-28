@@ -58,6 +58,9 @@ fn is_outline_supported(path: &Path) -> bool {
             | "jsx"
             | "mjs"
             | "cjs"
+            | "vue"
+            | "svelte"
+            | "astro"
             | "py"
             | "go"
             | "java"
@@ -65,10 +68,21 @@ fn is_outline_supported(path: &Path) -> bool {
             | "kts"
             | "swift"
             | "dart"
+            | "rb"
+            | "php"
+            | "cs"
             | "c"
             | "cpp"
             | "h"
             | "hpp"
+            | "sql"
+            | "html"
+            | "css"
+            | "scss"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "json"
             | "md"
     )
 }
@@ -133,13 +147,41 @@ fn extract_symbols_from_text(ext: &str, content: &str, limit: usize) -> Vec<(usi
                     || s.starts_with("enum ")
                     || (s.starts_with("const ") && (s.contains("=>") || s.contains("function(")))
             }
-            "java" | "kt" | "kts" | "swift" | "dart" => {
+            "java" | "kt" | "kts" | "swift" | "dart" | "cs" => {
                 let is_type = ["class ", "interface ", "enum ", "struct ", "protocol ", "extension "]
                     .iter()
                     .any(|kw| trimmed.contains(kw) && !trimmed.contains(';'));
-                let is_fn = (ext == "kt" || ext == "kts") && trimmed.starts_with("fun ")
-                    || (ext == "swift" && trimmed.contains("func "));
+                let is_fn = ((ext == "kt" || ext == "kts") && trimmed.starts_with("fun "))
+                    || (ext == "swift" && trimmed.contains("func "))
+                    || (matches!(ext, "java" | "dart" | "cs")
+                        && !trimmed.starts_with("if ")
+                        && !trimmed.starts_with("for ")
+                        && !trimmed.starts_with("while ")
+                        && !trimmed.starts_with("switch ")
+                        && !trimmed.starts_with("return ")
+                        && trimmed.contains('(')
+                        && (trimmed.ends_with('{') || trimmed.ends_with(") {")));
                 is_type || is_fn
+            }
+            "c" | "cpp" | "h" | "hpp" => {
+                let is_type = trimmed.starts_with("struct ")
+                    || trimmed.starts_with("class ")
+                    || trimmed.starts_with("enum ")
+                    || trimmed.starts_with("typedef ")
+                    || trimmed.starts_with("#define ");
+                let is_fn = !trimmed.starts_with("if ")
+                    && !trimmed.starts_with("for ")
+                    && !trimmed.starts_with("while ")
+                    && !trimmed.starts_with("switch ")
+                    && trimmed.contains('(')
+                    && (trimmed.ends_with('{') || trimmed.ends_with(");"));
+                is_type || is_fn
+            }
+            "rb" => trimmed.starts_with("def ") || trimmed.starts_with("class ") || trimmed.starts_with("module "),
+            "php" => trimmed.starts_with("function ") || trimmed.contains(" function ") || trimmed.starts_with("class "),
+            "sql" => {
+                let up = trimmed.to_ascii_uppercase();
+                up.starts_with("CREATE TABLE") || up.starts_with("CREATE VIEW") || up.starts_with("CREATE INDEX")
             }
             _ => false,
         };
@@ -177,11 +219,15 @@ impl Tool for RepoOutlineTool {
                 },
                 "max_files": {
                     "type": "integer",
-                    "description": "Maksimum berkas dipindai (opsional, default: 35)"
+                    "description": "Maksimum berkas dipindai (opsional, default: 50, maks: 200)"
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Lewati N berkas pertama untuk pagination (opsional, default: 0)"
                 },
                 "max_symbols": {
                     "type": "integer",
-                    "description": "Maksimum total simbol ditampilkan (opsional, default: 250)"
+                    "description": "Maksimum total simbol ditampilkan (opsional, default: 400, maks: 2000)"
                 }
             }
         })
@@ -192,13 +238,17 @@ impl Tool for RepoOutlineTool {
         let max_files = args
             .get("max_files")
             .and_then(|v| v.as_u64())
-            .unwrap_or(35)
-            .clamp(1, 120) as usize;
+            .unwrap_or(50)
+            .clamp(1, 200) as usize;
+        let offset = args
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
         let max_symbols = args
             .get("max_symbols")
             .and_then(|v| v.as_u64())
-            .unwrap_or(250)
-            .clamp(10, 1000) as usize;
+            .unwrap_or(400)
+            .clamp(10, 2000) as usize;
 
         let root = Path::new(root_str);
         if !root.exists() {
@@ -206,36 +256,52 @@ impl Tool for RepoOutlineTool {
         }
 
         let mut gitignore = GitignoreMatcher::from_root(root);
-        let mut files = Vec::new();
-        collect_code_files(root, &mut gitignore, max_files, &mut files);
+        let mut all_files = Vec::new();
+        let fetch_limit = offset.saturating_add(max_files).saturating_add(1).min(5_000);
+        collect_code_files(root, &mut gitignore, fetch_limit, &mut all_files);
+        let has_more_files = all_files.len() > offset.saturating_add(max_files);
+        let files: Vec<PathBuf> = all_files.into_iter().skip(offset).take(max_files).collect();
         if files.is_empty() {
             return Ok(format!(
-                "Tidak ada berkas kode/Markdown yang didukung pada '{}'.",
-                root_str
+                "Tidak ada berkas kode/Markdown yang didukung pada '{}' (offset {}).",
+                root_str, offset
             ));
         }
 
         let mut sections = Vec::new();
         let mut remaining = max_symbols;
+        let mut scanned = 0usize;
+        let mut skipped_large = 0usize;
+        let mut hit_symbol_cap = false;
+        let mut truncated_files = 0usize;
         for file in &files {
             if remaining == 0 {
+                hit_symbol_cap = true;
                 break;
             }
             let Ok(meta) = fs::metadata(file) else {
                 continue;
             };
-            if meta.len() > 1_000_000 {
+            if meta.len() > 2_000_000 {
+                skipped_large += 1;
                 continue;
             }
             let Ok(text) = fs::read_to_string(file) else {
                 continue;
             };
+            scanned += 1;
             let ext = file
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_lowercase())
                 .unwrap_or_default();
-            let syms = extract_symbols_from_text(&ext, &text, remaining.min(40));
+            let per_file_cap = remaining.min(80);
+            let syms = extract_symbols_from_text(&ext, &text, per_file_cap + 1);
+            let file_was_capped = syms.len() > per_file_cap;
+            if file_was_capped {
+                truncated_files += 1;
+            }
+            let syms: Vec<(usize, String)> = syms.into_iter().take(per_file_cap).collect();
             if syms.is_empty() {
                 continue;
             }
@@ -244,20 +310,43 @@ impl Tool for RepoOutlineTool {
             for (line_no, sig) in syms {
                 block.push_str(&format!("\n  L{}: {}", line_no, sig));
             }
+            if file_was_capped {
+                block.push_str("\n  ... (simbol file ini terpotong pada batas per-berkas)");
+            }
             sections.push(block);
         }
 
+        let mut notes = Vec::new();
+        if has_more_files || hit_symbol_cap {
+            notes.push(format!(
+                "terpotong — lanjutkan dengan offset={}",
+                offset + scanned + skipped_large
+            ));
+        }
+        if truncated_files > 0 {
+            notes.push(format!("{} berkas dipotong per-file cap (80 simbol)", truncated_files));
+        }
+        if skipped_large > 0 {
+            notes.push(format!("{} berkas >2 MB dilewati", skipped_large));
+        }
+        let footer = if notes.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n... [{}]", notes.join(" | "))
+        };
+
         if sections.is_empty() {
             Ok(format!(
-                "Memindai {} berkas di '{}', tetapi tidak ditemukan deklarasi simbol utama.",
-                files.len(),
-                root_str
+                "Memindai {} berkas di '{}' (offset {}), tetapi tidak ditemukan deklarasi simbol utama.{}",
+                scanned, root_str, offset, footer
             ))
         } else {
             Ok(format!(
-                "Peta Simbol Repo ({} berkas dipindai):\n\n{}",
-                files.len(),
-                sections.join("\n\n")
+                "Peta Simbol Repo ({} berkas dipindai, offset {}):\n\n{}{}",
+                scanned,
+                offset,
+                sections.join("\n\n"),
+                footer
             ))
         }
     }

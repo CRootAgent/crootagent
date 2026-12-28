@@ -77,9 +77,12 @@ pub fn get_or_create_session(cli: &Cli, config: &Config) -> Result<Session> {
         }
     }
 
-    let sess = if let Some(id_or_prefix) = &cli.session {
-        SessionStore::load(id_or_prefix)?
-    } else if cli.r#continue {
+    if let Some(id_or_prefix) = &cli.session {
+        let sess = SessionStore::load(id_or_prefix)?;
+        ensure_session_in_db(&sess);
+        return Ok(sess);
+    }
+    if cli.r#continue {
         let list = SessionStore::list().unwrap_or_default();
         if let Some(recent) = list.first() {
             if let Ok(sess) = SessionStore::load(&recent.id) {
@@ -87,12 +90,9 @@ pub fn get_or_create_session(cli: &Cli, config: &Config) -> Result<Session> {
                 return Ok(sess);
             }
         }
-        return create_and_register_session(provider, model);
-    } else {
-        return create_and_register_session(provider, model);
-    };
-    ensure_session_in_db(&sess);
-    Ok(sess)
+    }
+    // Lazy session: keep in memory until the first user prompt is sent.
+    Ok(SessionStore::new_draft(None, provider, model))
 }
 
 fn ensure_session_in_db(sess: &Session) {
@@ -107,12 +107,6 @@ fn ensure_session_in_db(sess: &Session) {
             total_tokens: 0,
         });
     }
-}
-
-fn create_and_register_session(provider: String, model: String) -> Result<Session> {
-    let sess = SessionStore::create(None, provider, model)?;
-    ensure_session_in_db(&sess);
-    Ok(sess)
 }
 
 pub fn mask_key(key: &Option<String>) -> String {

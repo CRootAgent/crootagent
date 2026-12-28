@@ -1,10 +1,10 @@
+mod archive;
+
 use anyhow::{Context, Result};
 use chrono::Utc;
-use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -113,7 +113,7 @@ impl DocumentEngine {
         Ok(db_doc)
     }
 
-    /// Extract text from file based on type (PDF, DOCX, Markdown, Plain Text, Code).
+    /// Extract text from file based on type (PDF, DOCX, PPTX, XLSX, EPUB, DOC, XLS, safe ZIP/RAR, Markdown, Plain Text, Code).
     pub fn extract_text(path: &Path, file_type: &str) -> Result<String> {
         match file_type.to_lowercase().as_str() {
             "pdf" => {
@@ -145,6 +145,32 @@ impl DocumentEngine {
                 Self::extract_docx_text(&bytes)
                     .with_context(|| format!("Gagal mengekstrak teks DOCX dari {:?}", path))
             }
+            "pptx" => {
+                let bytes = fs::read(path)
+                    .with_context(|| format!("Gagal membaca file PPTX {:?}", path))?;
+                Self::extract_pptx_text(&bytes)
+                    .with_context(|| format!("Gagal mengekstrak teks PPTX dari {:?}", path))
+            }
+            "xlsx" => {
+                let bytes = fs::read(path)
+                    .with_context(|| format!("Gagal membaca file XLSX {:?}", path))?;
+                Self::extract_xlsx_text(&bytes)
+                    .with_context(|| format!("Gagal mengekstrak teks XLSX dari {:?}", path))
+            }
+            "epub" => {
+                let bytes = fs::read(path)
+                    .with_context(|| format!("Gagal membaca file EPUB {:?}", path))?;
+                Self::extract_epub_text(&bytes)
+                    .with_context(|| format!("Gagal mengekstrak teks EPUB dari {:?}", path))
+            }
+            "doc" | "xls" => Self::extract_legacy_office_text(path, file_type),
+            "zip" => {
+                let bytes = fs::read(path)
+                    .with_context(|| format!("Gagal membaca arsip ZIP {:?}", path))?;
+                Self::extract_zip_archive_safe(&bytes)
+                    .with_context(|| format!("Gagal mengekstrak arsip ZIP aman dari {:?}", path))
+            }
+            "rar" => Self::extract_rar_archive_safe(path),
             _ => {
                 // Plain text / markdown / code
                 let content = fs::read_to_string(path)
@@ -203,125 +229,6 @@ impl DocumentEngine {
         Ok(sections.join("\n\n"))
     }
 
-    fn read_le_u16(slice: &[u8], offset: usize) -> Option<u16> {
-        let b = slice.get(offset..offset + 2)?;
-        Some(u16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn read_le_u32(slice: &[u8], offset: usize) -> Option<u32> {
-        let b = slice.get(offset..offset + 4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    /// Read `word/*.xml` entries using the ZIP Central Directory (works even when local headers use bit-3 data descriptors).
-    fn read_zip_xml_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
-        const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
-        const CD_SIG: u32 = 0x0201_4b50;
-        const LFH_SIG: u32 = 0x0403_4b50;
-
-        if bytes.len() < 22 {
-            anyhow::bail!("Berkas terlalu kecil untuk format arsip ZIP/DOCX.");
-        }
-
-        let min_pos = bytes.len().saturating_sub(65_557);
-        let mut eocd_pos = None;
-        let mut i = bytes.len() - 22;
-        loop {
-            if bytes[i..i + 4] == EOCD_SIG {
-                let comment_len = Self::read_le_u16(bytes, i + 20).unwrap_or(0) as usize;
-                if i + 22 + comment_len == bytes.len() {
-                    eocd_pos = Some(i);
-                    break;
-                }
-            }
-            if i == min_pos {
-                break;
-            }
-            i -= 1;
-        }
-
-        let eocd = eocd_pos.ok_or_else(|| anyhow::anyhow!("Signature ZIP EOCD tidak ditemukan (bukan file DOCX valid)."))?;
-        let cd_size = Self::read_le_u32(bytes, eocd + 12).unwrap_or(0) as usize;
-        let cd_offset = Self::read_le_u32(bytes, eocd + 16).unwrap_or(0) as usize;
-        let cd_end = cd_offset.saturating_add(cd_size);
-        if cd_offset >= bytes.len() || cd_end > bytes.len() {
-            anyhow::bail!("Offset Central Directory ZIP/DOCX tidak valid.");
-        }
-
-        let mut results = Vec::new();
-        let mut cursor = cd_offset;
-        while cursor + 46 <= cd_end {
-            if Self::read_le_u32(bytes, cursor) != Some(CD_SIG) {
-                break;
-            }
-            let method = Self::read_le_u16(bytes, cursor + 10).unwrap_or(0);
-            let comp_size = Self::read_le_u32(bytes, cursor + 20).unwrap_or(0) as usize;
-            let uncomp_size = Self::read_le_u32(bytes, cursor + 24).unwrap_or(0) as usize;
-            let name_len = Self::read_le_u16(bytes, cursor + 28).unwrap_or(0) as usize;
-            let extra_len = Self::read_le_u16(bytes, cursor + 30).unwrap_or(0) as usize;
-            let comment_len = Self::read_le_u16(bytes, cursor + 32).unwrap_or(0) as usize;
-            let local_offset = Self::read_le_u32(bytes, cursor + 42).unwrap_or(0) as usize;
-
-            let name_start = cursor + 46;
-            let next_entry = name_start + name_len + extra_len + comment_len;
-            if next_entry > bytes.len() {
-                break;
-            }
-            let name = String::from_utf8_lossy(&bytes[name_start..name_start + name_len]).to_string();
-            cursor = next_entry;
-
-            let interested = name == "word/document.xml"
-                || name.starts_with("word/header") && name.ends_with(".xml")
-                || name.starts_with("word/footer") && name.ends_with(".xml")
-                || name == "word/footnotes.xml"
-                || name == "word/endnotes.xml";
-            if !interested || local_offset + 30 > bytes.len() {
-                continue;
-            }
-            if Self::read_le_u32(bytes, local_offset) != Some(LFH_SIG) {
-                continue;
-            }
-            let lfh_name_len = Self::read_le_u16(bytes, local_offset + 26).unwrap_or(0) as usize;
-            let lfh_extra_len = Self::read_le_u16(bytes, local_offset + 28).unwrap_or(0) as usize;
-            let data_start = local_offset + 30 + lfh_name_len + lfh_extra_len;
-            let data_end = data_start.saturating_add(comp_size);
-            if data_end > bytes.len() {
-                continue;
-            }
-
-            let compressed = &bytes[data_start..data_end];
-            // Cap decompressed single XML stream to 64 MiB to guard against zip bombs
-            const MAX_XML_BYTES: usize = 64 * 1024 * 1024;
-            let out_bytes = match method {
-                0 => {
-                    if compressed.len() > MAX_XML_BYTES {
-                        anyhow::bail!("Ukuran XML DOCX melebihi batas aman 64 MB.");
-                    }
-                    compressed.to_vec()
-                }
-                8 => {
-                    if uncomp_size > MAX_XML_BYTES {
-                        anyhow::bail!("Ukuran XML DOCX melebihi batas aman 64 MB.");
-                    }
-                    let mut decoder = DeflateDecoder::new(compressed).take((MAX_XML_BYTES + 1) as u64);
-                    let mut buf = Vec::with_capacity(uncomp_size.min(1024 * 1024));
-                    decoder.read_to_end(&mut buf)?;
-                    if buf.len() > MAX_XML_BYTES {
-                        anyhow::bail!("Ukuran XML DOCX melebihi batas aman 64 MB.");
-                    }
-                    buf
-                }
-                other => anyhow::bail!("Metode kompresi ZIP ({}) pada DOCX belum didukung.", other),
-            };
-
-            results.push((name, out_bytes));
-        }
-
-        results.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(results)
-    }
-
-    /// Convert WordprocessingML (`word/document.xml`) into structured UTF-8 plain text.
     fn parse_wordprocessing_xml(xml: &str) -> String {
         let mut out = String::new();
         let mut rest = xml;
@@ -419,7 +326,7 @@ impl DocumentEngine {
             .join("\n")
     }
 
-    fn decode_xml_entities(input: &str) -> String {
+    pub(super) fn decode_xml_entities(input: &str) -> String {
         if !input.contains('&') {
             return input.to_string();
         }
@@ -533,6 +440,29 @@ impl DocumentEngine {
         let docs = db.list_documents(session_id)?;
         if docs.is_empty() {
             return Ok(String::new());
+        }
+
+        // Prefer SQLite FTS5 BM25 ranking when available and matched
+        if let Ok(fts_hits) = db.search_chunks_fts(session_id, query, max_chunks) {
+            if !fts_hits.is_empty() {
+                let mut context_block = String::from("\n=== GROUNDED CONTEXT FROM NOTEBOOKLM DOCUMENTS ===\n");
+                for (idx, (score, path, chunk_idx, content)) in fts_hits.into_iter().enumerate() {
+                    let file_name = Path::new(&path)
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or(path.clone());
+                    context_block.push_str(&format!(
+                        "\n--- [Source #{}: {} | Chunk #{} | BM25 Score: {:.2}] ---\n{}\n",
+                        idx + 1,
+                        file_name,
+                        chunk_idx + 1,
+                        score,
+                        content
+                    ));
+                }
+                context_block.push_str("\n=== END GROUNDED CONTEXT ===\n");
+                return Ok(context_block);
+            }
         }
 
         let query_terms: Vec<String> = query

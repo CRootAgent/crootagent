@@ -74,7 +74,24 @@ impl GitignoreMatcher {
         } else {
             root.parent().unwrap_or_else(|| Path::new("."))
         };
-        matcher.load_dir(base);
+        // Walk ancestors up to the repo root (`.git`) so subdirectory searches still obey root `.gitignore`
+        let mut chain: Vec<PathBuf> = Vec::new();
+        let mut cur = base;
+        loop {
+            chain.push(cur.to_path_buf());
+            if cur.join(".git").exists() {
+                break;
+            }
+            match cur.parent() {
+                Some(parent) if parent != cur && !parent.as_os_str().is_empty() && chain.len() < 12 => {
+                    cur = parent;
+                }
+                _ => break,
+            }
+        }
+        for dir in chain.into_iter().rev() {
+            matcher.load_dir(&dir);
+        }
         matcher
     }
 

@@ -86,6 +86,11 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         example: "/edit",
     },
     SlashCommandDef {
+        name: "/queue",
+        description: "Lihat, edit (/queue edit [no] [teks]), atau hapus prompt dalam antrean",
+        example: "/queue [edit|del|clear]",
+    },
+    SlashCommandDef {
         name: "/pin",
         description: "Pin atau lepas pin sesi aktif agar selalu tampil di paling atas",
         example: "/pin",
@@ -244,6 +249,11 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         name: "/compact",
         description: "Ringkas riwayat percakapan panjang agar hemat token & bebas overflow",
         example: "/compact",
+    },
+    SlashCommandDef {
+        name: "/failover",
+        description: "Aktifkan atau matikan auto-failover ke provider cadangan (on/off)",
+        example: "/failover [on|off]",
     },
     SlashCommandDef {
         name: "/undo",

@@ -110,6 +110,7 @@ pub struct TuiApp {
     pub session: Session,
     pub input: String,
     pub cursor_position: usize,
+    pub input_select_all_armed: bool,
     pub slash_selected_index: usize,
     pub messages: Vec<ChatMessageItem>,
     pub grounded_docs: Vec<(String, String, i64)>, // (path, type, chunks)
@@ -193,6 +194,15 @@ pub struct TuiApp {
     pub is_dragging_selection: bool,
     pub clipboard_notice: Option<(String, Instant)>,
 
+    // Render & Workspace Performance Caches (prevent 25 FPS full-history reparsing & disk I/O)
+    pub msg_render_cache: Vec<CachedMsgRender>,
+    pub stream_render_cache: Option<CachedStreamRender>,
+    pub loading_header_plain_lines: Vec<String>,
+    pub cached_cwd: String,
+    pub git_branch_cache: std::sync::Mutex<(Option<String>, Instant)>,
+    pub ctx_tokens_cache: std::sync::Mutex<(usize, usize, usize)>,
+    pub at_files_cache: std::sync::Mutex<Option<(Instant, std::path::PathBuf, Option<std::time::SystemTime>, Vec<String>)>>,
+
     // Error & Timing
     pub api_error: Option<String>,
     pub start_time: Instant,
@@ -219,6 +229,24 @@ pub struct TuiApp {
 pub enum ClickAction {
     OpenUrl(String),
     CopyText(String, &'static str),
+    CopyAllMessages,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedMsgRender {
+    pub key: u64,
+    pub width: usize,
+    pub rows: Vec<Vec<RichSpan>>,
+    pub plain_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedStreamRender {
+    pub text_len: usize,
+    pub reasoning_len: usize,
+    pub width: usize,
+    pub rows: Vec<Vec<RichSpan>>,
+    pub plain_lines: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -314,26 +342,36 @@ impl TuiApp {
             }
         }
 
-        // Load documents & media assets from SQLite
+        // Load documents & media assets from SQLite only for persisted sessions (reusing agent.db)
         let mut grounded_docs = Vec::new();
         let mut session_media = Vec::new();
-        if let Ok(db) = Database::open_default() {
-            let _ = db.ensure_session(&DbSession {
-                id: session.id.clone(),
-                name: session.name.clone(),
-                created_at: session.created_at.to_rfc3339(),
-                updated_at: session.updated_at.to_rfc3339(),
-                provider: session.provider.clone(),
-                model: session.model.clone(),
-                total_tokens: 0,
-            });
-            if let Ok(docs) = db.list_documents(&session.id) {
-                for d in docs {
-                    grounded_docs.push((d.file_path, d.file_type, d.chunk_count));
+        let is_persisted = !session.messages.is_empty() || SessionStore::exists(&session.id);
+        if is_persisted {
+            let load_from_db = |db: &Database, docs_out: &mut Vec<(String, String, i64)>, media_out: &mut Vec<DbMediaAsset>| {
+                let _ = db.ensure_session(&DbSession {
+                    id: session.id.clone(),
+                    name: session.name.clone(),
+                    created_at: session.created_at.to_rfc3339(),
+                    updated_at: session.updated_at.to_rfc3339(),
+                    provider: session.provider.clone(),
+                    model: session.model.clone(),
+                    total_tokens: 0,
+                });
+                if let Ok(docs) = db.list_documents(&session.id) {
+                    for d in docs {
+                        docs_out.push((d.file_path, d.file_type, d.chunk_count));
+                    }
                 }
-            }
-            if let Ok(assets) = db.list_media_assets(&session.id) {
-                session_media = assets;
+                if let Ok(assets) = db.list_media_assets(&session.id) {
+                    *media_out = assets;
+                }
+            };
+            if let Some(ref db_lock) = agent.db {
+                if let Ok(db) = db_lock.lock() {
+                    load_from_db(&db, &mut grounded_docs, &mut session_media);
+                }
+            } else if let Ok(db) = Database::open_default() {
+                load_from_db(&db, &mut grounded_docs, &mut session_media);
             }
         }
 
@@ -358,6 +396,7 @@ impl TuiApp {
             session,
             input: String::new(),
             cursor_position: 0,
+            input_select_all_armed: false,
             slash_selected_index: 0,
             messages,
             grounded_docs,
@@ -424,6 +463,13 @@ impl TuiApp {
             selection_cursor: None,
             is_dragging_selection: false,
             clipboard_notice: None,
+            msg_render_cache: Vec::new(),
+            stream_render_cache: None,
+            loading_header_plain_lines: Vec::new(),
+            cached_cwd: Self::cwd_name(),
+            git_branch_cache: std::sync::Mutex::new((Self::git_branch(), Instant::now())),
+            ctx_tokens_cache: std::sync::Mutex::new((usize::MAX, 0, 0)),
+            at_files_cache: std::sync::Mutex::new(None),
             api_error,
             start_time: Instant::now(),
             prompt_history: Vec::new(),
@@ -676,59 +722,82 @@ impl TuiApp {
 
     pub fn apply_failover_with_save(&mut self, failover: Option<FailoverInfo>, persist: bool) -> String {
         if let Some(info) = failover {
-            self.active_provider = info.to_provider.clone();
-            self.active_model = info.to_model.clone();
-            self.agent.update_provider(&info.to_provider, Some(&info.to_model));
-            self.session.provider = info.to_provider.clone();
-            self.session.model = info.to_model.clone();
-            if persist {
-                let _ = SessionStore::save(&self.session);
+            let is_permanent = info.discovered_models.is_some()
+                || info.reason.contains("tidak ditemukan")
+                || info.reason.contains("tidak tersedia");
+
+            if is_permanent {
+                self.active_provider = info.to_provider.clone();
+                self.active_model = info.to_model.clone();
+                self.agent.update_provider(&info.to_provider, Some(&info.to_model));
+                self.session.provider = info.to_provider.clone();
+                self.session.model = info.to_model.clone();
+                if persist {
+                    let _ = SessionStore::save(&self.session);
+                }
+
+                let mut synced_count = 0usize;
+                if let Some(ref discovered) = info.discovered_models {
+                    let canonical = Config::canonical_provider_name(&info.to_provider);
+                    let baseline_static: Vec<&str> = MODEL_CHOICES
+                        .iter()
+                        .filter(|m| Config::canonical_provider_name(m.provider_id) == canonical)
+                        .map(|m| m.model_id)
+                        .collect();
+
+                    if persist {
+                        let _ = self.agent.config.sync_provider_models(&canonical, discovered, &baseline_static);
+                        let _ = self.agent.config.activate_provider_and_save(&canonical, Some(&info.to_model));
+                    } else {
+                        self.agent.config.sync_provider_models_in_memory(&canonical, discovered, &baseline_static);
+                        self.agent.config.activate_provider_in_memory(&canonical, Some(&info.to_model));
+                    }
+                    synced_count = discovered.len();
+                } else if info.from_provider.eq_ignore_ascii_case(&info.to_provider)
+                    && info.reason.contains("tidak tersedia")
+                {
+                    if persist {
+                        let _ = self.agent.config.activate_provider_and_save(&info.to_provider, Some(&info.to_model));
+                    } else {
+                        self.agent.config.activate_provider_in_memory(&info.to_provider, Some(&info.to_model));
+                    }
+                }
+
+                let sync_note = if synced_count > 0 {
+                    format!(" Daftar {} model di menu Select Model otomatis diperbarui.", synced_count)
+                } else {
+                    String::new()
+                };
+                self.messages.push(ChatMessageItem {
+                    sender: "System".to_string(),
+                    text: format!(
+                        "↻ Auto-switch: '{}' ({}) {}, otomatis beralih ke '{}' ({}).{}",
+                        info.from_model, info.from_provider, info.reason, info.to_model, info.to_provider, sync_note
+                    ),
+                    reasoning: None,
+                    tokens: None,
+                    mode_name: self.mode.name().to_string(),
+                    mode_color: self.mode.color(),
+                    model_info: format!("{} {}", info.to_model, info.to_provider),
+                });
+                return format!("{} {}", self.active_model, self.active_provider);
             }
 
-            let mut synced_count = 0usize;
-            if let Some(ref discovered) = info.discovered_models {
-                let canonical = Config::canonical_provider_name(&info.to_provider);
-                let baseline_static: Vec<&str> = MODEL_CHOICES
-                    .iter()
-                    .filter(|m| Config::canonical_provider_name(m.provider_id) == canonical)
-                    .map(|m| m.model_id)
-                    .collect();
-
-                if persist {
-                    let _ = self.agent.config.sync_provider_models(&canonical, discovered, &baseline_static);
-                    let _ = self.agent.config.activate_provider_and_save(&canonical, Some(&info.to_model));
-                } else {
-                    self.agent.config.sync_provider_models_in_memory(&canonical, discovered, &baseline_static);
-                    self.agent.config.activate_provider_in_memory(&canonical, Some(&info.to_model));
-                }
-                synced_count = discovered.len();
-            } else if info.from_provider.eq_ignore_ascii_case(&info.to_provider)
-                && info.reason.contains("tidak tersedia")
-            {
-                if persist {
-                    let _ = self.agent.config.activate_provider_and_save(&info.to_provider, Some(&info.to_model));
-                } else {
-                    self.agent.config.activate_provider_in_memory(&info.to_provider, Some(&info.to_model));
-                }
-            }
-
-            let sync_note = if synced_count > 0 {
-                format!(" Daftar {} model di menu Select Model otomatis diperbarui.", synced_count)
-            } else {
-                String::new()
-            };
+            // Transient failover (429 rate limit, 5xx, timeout, network): keep user's primary selection
+            // so the next prompt automatically tries their preferred provider again.
             self.messages.push(ChatMessageItem {
                 sender: "System".to_string(),
                 text: format!(
-                    "↻ Auto-switch: '{}' ({}) {}, otomatis beralih ke '{}' ({}).{}",
-                    info.from_model, info.from_provider, info.reason, info.to_model, info.to_provider, sync_note
+                    "↻ Failover sementara: '{}' ({}) {}, giliran ini dilayani '{}' ({}). Provider utama tetap dipertahankan.",
+                    info.from_model, info.from_provider, info.reason, info.to_model, info.to_provider
                 ),
                 reasoning: None,
                 tokens: None,
                 mode_name: self.mode.name().to_string(),
                 mode_color: self.mode.color(),
-                model_info: format!("{} {}", info.to_model, info.to_provider),
+                model_info: format!("{} {} (failover)", info.to_model, info.to_provider),
             });
+            return format!("{} {} (failover)", info.to_model, info.to_provider);
         }
         format!("{} {}", self.active_model, self.active_provider)
     }
@@ -887,18 +956,7 @@ impl TuiApp {
         } else {
             self.session_drafts.remove(&self.session.id);
         }
-        let new_sess = SessionStore::create(None, self.active_provider.clone(), self.active_model.clone())?;
-        if let Ok(db) = Database::open_default() {
-            let _ = db.insert_session(&DbSession {
-                id: new_sess.id.clone(),
-                name: new_sess.name.clone(),
-                created_at: new_sess.created_at.to_rfc3339(),
-                updated_at: new_sess.updated_at.to_rfc3339(),
-                provider: new_sess.provider.clone(),
-                model: new_sess.model.clone(),
-                total_tokens: 0,
-            });
-        }
+        let new_sess = SessionStore::new_draft(None, self.active_provider.clone(), self.active_model.clone());
         self.session = new_sess;
         self.messages.clear();
         self.input.clear();
@@ -1032,6 +1090,15 @@ impl TuiApp {
             self.session.name = new_title.clone();
             let _ = SessionStore::save(&self.session);
             if let Ok(db) = Database::open_default() {
+                let _ = db.ensure_session(&DbSession {
+                    id: self.session.id.clone(),
+                    name: new_title.clone(),
+                    created_at: self.session.created_at.to_rfc3339(),
+                    updated_at: self.session.updated_at.to_rfc3339(),
+                    provider: self.session.provider.clone(),
+                    model: self.session.model.clone(),
+                    total_tokens: 0,
+                });
                 let _ = db.update_session_name(&self.session.id, &new_title);
             }
             self.refresh_sessions();
@@ -1135,18 +1202,7 @@ impl TuiApp {
         }
 
         if active_was_deleted {
-            let new_sess = SessionStore::create(None, self.active_provider.clone(), self.active_model.clone())?;
-            if let Ok(db) = Database::open_default() {
-                let _ = db.insert_session(&DbSession {
-                    id: new_sess.id.clone(),
-                    name: new_sess.name.clone(),
-                    created_at: new_sess.created_at.to_rfc3339(),
-                    updated_at: new_sess.updated_at.to_rfc3339(),
-                    provider: new_sess.provider.clone(),
-                    model: new_sess.model.clone(),
-                    total_tokens: 0,
-                });
-            }
+            let new_sess = SessionStore::new_draft(None, self.active_provider.clone(), self.active_model.clone());
             self.session = new_sess;
             self.messages.clear();
             self.grounded_docs.clear();
@@ -1182,20 +1238,66 @@ impl TuiApp {
         self.is_dragging_selection = false;
     }
 
+    fn visual_plain_line_count(&self) -> usize {
+        if !self.rendered_visual_lines.is_empty() {
+            return self.rendered_visual_lines.len();
+        }
+        let msg_total: usize = self.msg_render_cache.iter().map(|c| c.plain_lines.len()).sum();
+        let hdr_total = if self.is_loading { self.loading_header_plain_lines.len() } else { 0 };
+        let stream_total = if self.is_loading {
+            self.stream_render_cache
+                .as_ref()
+                .map(|s| s.plain_lines.len())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        msg_total + hdr_total + stream_total
+    }
+
+    fn visual_plain_line_at(&self, idx: usize) -> Option<&str> {
+        if !self.rendered_visual_lines.is_empty() {
+            return self.rendered_visual_lines.get(idx).map(|s| s.as_str());
+        }
+        let mut cursor = idx;
+        for c in &self.msg_render_cache {
+            if cursor < c.plain_lines.len() {
+                return Some(c.plain_lines[cursor].as_str());
+            }
+            cursor -= c.plain_lines.len();
+        }
+        if self.is_loading {
+            if cursor < self.loading_header_plain_lines.len() {
+                return Some(self.loading_header_plain_lines[cursor].as_str());
+            }
+            cursor -= self.loading_header_plain_lines.len();
+            if let Some(ref s) = self.stream_render_cache {
+                if cursor < s.plain_lines.len() {
+                    return Some(s.plain_lines[cursor].as_str());
+                }
+            }
+        }
+        None
+    }
+
     pub fn extract_selected_chat_text(&self) -> String {
         let (Some(a), Some(b)) = (self.selection_anchor, self.selection_cursor) else {
             return String::new();
         };
-        if self.rendered_visual_lines.is_empty() {
+        let total = self.visual_plain_line_count();
+        if total == 0 {
             return String::new();
         }
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        let max_row = self.rendered_visual_lines.len().saturating_sub(1);
+        let max_row = total.saturating_sub(1);
         let r0 = start.0.min(max_row);
         let r1 = end.0.min(max_row);
         let mut out_lines = Vec::new();
         for r in r0..=r1 {
-            let line_chars: Vec<char> = self.rendered_visual_lines[r].chars().collect();
+            let Some(line) = self.visual_plain_line_at(r) else {
+                continue;
+            };
+            let line_chars: Vec<char> = line.chars().collect();
             let c_from = if r == r0 { start.1.min(line_chars.len()) } else { 0 };
             let c_to = if r == r1 {
                 (end.1 + 1).min(line_chars.len())
@@ -1243,6 +1345,10 @@ impl TuiApp {
             .unwrap_or_else(|_| "workspace".to_string())
     }
 
+    pub fn cached_cwd_name(&self) -> &str {
+        &self.cached_cwd
+    }
+
     pub fn git_branch() -> Option<String> {
         if let Ok(head) = fs::read_to_string(".git/HEAD") {
             let trimmed = head.trim();
@@ -1253,6 +1359,36 @@ impl TuiApp {
             }
         }
         None
+    }
+
+    pub fn cached_git_branch(&self) -> Option<String> {
+        if let Ok(mut guard) = self.git_branch_cache.lock() {
+            if guard.1.elapsed() >= std::time::Duration::from_secs(4) {
+                guard.0 = Self::git_branch();
+                guard.1 = Instant::now();
+            }
+            return guard.0.clone();
+        }
+        Self::git_branch()
+    }
+
+    pub fn cached_session_tokens(&self) -> usize {
+        let msg_count = self.session.messages.len();
+        let last_len = self
+            .session
+            .messages
+            .last()
+            .and_then(|m| m.content.as_ref().map(|s| s.len()))
+            .unwrap_or(0);
+        if let Ok(mut guard) = self.ctx_tokens_cache.lock() {
+            if guard.0 == msg_count && guard.1 == last_len {
+                return guard.2;
+            }
+            let est = Agent::estimate_session_tokens(&self.session.messages);
+            *guard = (msg_count, last_len, est);
+            return est;
+        }
+        Agent::estimate_session_tokens(&self.session.messages)
     }
 
 
@@ -1299,11 +1435,164 @@ impl TuiApp {
         self.pending_model_delete = None;
     }
 
+    pub fn clear_input(&mut self) {
+        self.input.clear();
+        self.cursor_position = 0;
+        self.input_select_all_armed = false;
+        self.slash_selected_index = 0;
+        self.at_selected_index = 0;
+    }
+
     pub fn clear_prompt_queue(&mut self) -> usize {
         let dropped = self.prompt_queue.len();
         self.prompt_queue.clear();
         self.queued_media.clear();
         dropped
+    }
+
+    /// Pulls a 1-based queued prompt back into the composer input (and restores its queued media)
+    /// so the user can edit it and re-queue or force-run.
+    pub fn pop_queued_at_for_edit(&mut self, one_based_index: usize) -> Option<QueuedPrompt> {
+        if one_based_index == 0 || one_based_index > self.prompt_queue.len() {
+            return None;
+        }
+        let idx = one_based_index - 1;
+        let item = self.prompt_queue.remove(idx)?;
+        if idx < self.queued_media.len() {
+            if let Some(media) = self.queued_media.remove(idx) {
+                if !media.is_empty() {
+                    self.pending_media.extend(media);
+                }
+            }
+        }
+        self.input = item.prompt.clone();
+        self.cursor_position = self.input_char_len();
+        self.slash_selected_index = 0;
+        self.at_selected_index = 0;
+        Some(item)
+    }
+
+    /// Pulls the most recently queued prompt back into the composer for quick editing.
+    pub fn pop_last_queued_for_edit(&mut self) -> Option<QueuedPrompt> {
+        let len = self.prompt_queue.len();
+        if len == 0 {
+            None
+        } else {
+            self.pop_queued_at_for_edit(len)
+        }
+    }
+
+    /// Updates a 1-based queued prompt's text directly in place without removing it from the queue.
+    pub fn edit_queued_prompt(&mut self, one_based_index: usize, new_text: &str) -> Result<String, String> {
+        let trimmed = new_text.trim();
+        if trimmed.is_empty() {
+            return Err("Teks pengganti tidak boleh kosong.".to_string());
+        }
+        if one_based_index == 0 || one_based_index > self.prompt_queue.len() {
+            return Err(format!(
+                "Nomor antrean #{} tidak ditemukan (total antrean: {}).",
+                one_based_index,
+                self.prompt_queue.len()
+            ));
+        }
+        let item = &mut self.prompt_queue[one_based_index - 1];
+        item.prompt = trimmed.to_string();
+        item.display_text = trimmed.to_string();
+        Ok(trimmed.to_string())
+    }
+
+    /// Removes a 1-based queued prompt and its corresponding queued media attachments.
+    pub fn remove_queued_prompt(&mut self, one_based_index: usize) -> Option<QueuedPrompt> {
+        if one_based_index == 0 || one_based_index > self.prompt_queue.len() {
+            return None;
+        }
+        let idx = one_based_index - 1;
+        let item = self.prompt_queue.remove(idx)?;
+        if idx < self.queued_media.len() {
+            self.queued_media.remove(idx);
+        }
+        Some(item)
+    }
+
+    /// Handles `/queue`, `/queue list`, `/queue edit [N] [teks]`, `/queue del <N>`, and `/queue clear`.
+    pub fn handle_queue_command(&mut self, raw_cmd: &str) {
+        let rest = raw_cmd.trim().strip_prefix("/queue").unwrap_or("").trim();
+        let reply = if rest.is_empty() || rest == "list" {
+            if self.prompt_queue.is_empty() {
+                "Antrean prompt kosong.".to_string()
+            } else {
+                let lines: Vec<String> = self
+                    .prompt_queue
+                    .iter()
+                    .enumerate()
+                    .map(|(i, q)| format!("  #{}: {}", i + 1, q.display_text))
+                    .collect();
+                format!(
+                    "⏳ Daftar Antrean ({}):\n{}\nGunakan `Ctrl+R` atau `/queue edit [nomor] [teks baru]` untuk mengedit, `/queue del <nomor>` untuk menghapus.",
+                    self.prompt_queue.len(),
+                    lines.join("\n")
+                )
+            }
+        } else if rest == "clear" {
+            let dropped = self.clear_prompt_queue();
+            format!("🗑 {} prompt dalam antrean dibersihkan.", dropped)
+        } else if rest == "edit" || rest.starts_with("edit ") {
+            let arg = rest.strip_prefix("edit").unwrap_or("").trim();
+            if arg.is_empty() {
+                match self.pop_last_queued_for_edit() {
+                    Some(item) => format!("✎ Prompt antrean terakhir dimuat ke input untuk diedit: {}", item.display_text),
+                    None => "Antrean prompt kosong, tidak ada yang bisa diedit.".to_string(),
+                }
+            } else {
+                let mut parts = arg.splitn(2, char::is_whitespace);
+                let idx_tok = parts.next().unwrap_or("").trim_start_matches('#');
+                let new_text = parts.next().unwrap_or("").trim();
+                match idx_tok.parse::<usize>() {
+                    Ok(n) if new_text.is_empty() => match self.pop_queued_at_for_edit(n) {
+                        Some(item) => format!("✎ Antrean #{} dimuat ke input untuk diedit: {}", n, item.display_text),
+                        None => format!("Nomor antrean #{} tidak ditemukan (total: {}).", n, self.prompt_queue.len()),
+                    },
+                    Ok(n) => match self.edit_queued_prompt(n, new_text) {
+                        Ok(updated) => format!("✎ Antrean #{} diperbarui: {}", n, updated),
+                        Err(e) => e,
+                    },
+                    Err(_) => {
+                        // Treat `/queue edit <teks baru>` as editing the last queued prompt in place
+                        let last_idx = self.prompt_queue.len();
+                        match self.edit_queued_prompt(last_idx, arg) {
+                            Ok(updated) => format!("✎ Antrean #{} diperbarui: {}", last_idx, updated),
+                            Err(e) => e,
+                        }
+                    }
+                }
+            }
+        } else if rest.starts_with("del ") || rest.starts_with("rm ") {
+            let idx_tok = rest
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .trim_start_matches('#');
+            match idx_tok.parse::<usize>() {
+                Ok(n) => match self.remove_queued_prompt(n) {
+                    Some(item) => format!("🗑 Antrean #{} dihapus: {}", n, item.display_text),
+                    None => format!("Nomor antrean #{} tidak ditemukan (total: {}).", n, self.prompt_queue.len()),
+                },
+                Err(_) => "Format: `/queue del <nomor>` (contoh: `/queue del 1`).".to_string(),
+            }
+        } else {
+            "Perintah antrean: `/queue`, `/queue edit [nomor] [teks baru]`, `/queue del <nomor>`, `/queue clear`, atau `Ctrl+R`.".to_string()
+        };
+
+        self.messages.push(ChatMessageItem {
+            sender: "System".to_string(),
+            text: reply,
+            reasoning: None,
+            tokens: None,
+            mode_name: self.mode.name().to_string(),
+            mode_color: self.mode.color(),
+            model_info: format!("{} {}", self.active_model, self.active_provider),
+        });
+        self.scroll_to_bottom();
     }
 
     pub fn attach_media_paths(&mut self, paths: &[String]) -> Vec<String> {
@@ -1583,10 +1872,46 @@ impl TuiApp {
     }
 
     /// Detect an active `@query`, `/attach query`, `/media attach query`, or `/context add query` completion target.
+    /// Uses a short-lived in-memory workspace file index keyed by cwd + root mtime so typing `@` never blocks the UI thread.
     pub fn get_matching_at_files(&self) -> (usize, Vec<String>) {
         let Some((trigger_idx, clean_q, _)) = self.file_completion_context() else {
             return (0, Vec::new());
         };
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let dir_mtime = fs::metadata(&cwd).and_then(|m| m.modified()).ok();
+
+        let filter_from = |all_files: &[String]| -> Vec<String> {
+            let q = clean_q.to_lowercase();
+            all_files
+                .iter()
+                .filter(|f| {
+                    if q.is_empty() {
+                        true
+                    } else {
+                        f.to_lowercase().contains(&q)
+                    }
+                })
+                .take(8)
+                .cloned()
+                .collect()
+        };
+
+        if let Ok(mut guard) = self.at_files_cache.lock() {
+            let cache_valid = guard.as_ref().map_or(false, |(ts, cached_cwd, cached_mtime, _)| {
+                ts.elapsed() < std::time::Duration::from_secs(3)
+                    && *cached_cwd == cwd
+                    && *cached_mtime == dir_mtime
+            });
+            if !cache_valid {
+                let mut all_files = Vec::new();
+                crate::tools::find_files::collect_workspace_files(Path::new("."), "", 1_500, &mut all_files);
+                *guard = Some((Instant::now(), cwd, dir_mtime, all_files));
+            }
+            if let Some((_, _, _, ref indexed)) = *guard {
+                return (trigger_idx, filter_from(indexed));
+            }
+        }
+
         let mut files = Vec::new();
         crate::tools::find_files::collect_workspace_files(Path::new("."), &clean_q, 8, &mut files);
         (trigger_idx, files)
@@ -1636,6 +1961,8 @@ impl TuiApp {
         self.progress_history.clear();
         self.streaming_text.clear();
         self.streaming_reasoning.clear();
+        self.stream_render_cache = None;
+        self.loading_header_plain_lines.clear();
         self.interrupt_armed = false;
         self.armed_time = None;
         self.pending_confirm = None;
@@ -1643,6 +1970,10 @@ impl TuiApp {
 
     pub fn clear_conversation_history(&mut self) {
         self.messages.clear();
+        self.msg_render_cache.clear();
+        self.stream_render_cache = None;
+        self.loading_header_plain_lines.clear();
+        self.rendered_visual_lines.clear();
         self.session.messages.retain(|m| m.role == "system");
         let _ = SessionStore::save(&self.session);
         self.agent.clear_checkpoints();
@@ -1804,9 +2135,44 @@ impl TuiApp {
         Some(prompt)
     }
 
+    pub fn sync_session_progress_from_disk(&mut self) -> usize {
+        let Ok(disk_sess) = SessionStore::load(&self.session.id) else {
+            return 0;
+        };
+        if disk_sess.messages.len() <= self.session.messages.len() {
+            return 0;
+        }
+        let added_tools = disk_sess.messages[self.session.messages.len()..]
+            .iter()
+            .filter(|m| m.role == "tool")
+            .count();
+        self.session = disk_sess;
+        added_tools
+    }
+
+    pub fn has_partial_progress_after_last_user(&self) -> bool {
+        let Some(last_user_idx) = self.session.messages.iter().rposition(|m| m.role == "user") else {
+            return false;
+        };
+        self.session.messages[last_user_idx + 1..]
+            .iter()
+            .any(|m| m.role == "tool")
+    }
+
     pub fn prepare_retry_or_regenerate(&mut self) -> Option<(String, Vec<MediaAttachment>)> {
         let last_was_error = self.messages.last().map(|m| m.sender == "Error").unwrap_or(false);
         if last_was_error {
+            if self.has_partial_progress_after_last_user() {
+                while self.messages.last().map(|m| m.sender == "Error").unwrap_or(false) {
+                    self.messages.pop();
+                }
+                self.api_error = None;
+                return Some((
+                    "Lanjutkan langsung dari hasil langkah tool terakhir di atas tanpa mengulang perintah atau perubahan file yang sudah selesai."
+                        .to_string(),
+                    Vec::new(),
+                ));
+            }
             if let Some((prompt, media)) = self.last_submitted_prompt.clone() {
                 while self.messages.last().map(|m| m.sender == "Error").unwrap_or(false) {
                     self.messages.pop();

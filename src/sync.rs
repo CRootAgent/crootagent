@@ -727,9 +727,10 @@ pub fn render_qr_unicode(data: &str) -> Result<String> {
     };
 
     let mut out = String::new();
-    let mut y: isize = -1;
-    while y <= width as isize {
-        for x in -1..=(width as isize) {
+    let quiet: isize = 2;
+    let mut y: isize = -quiet;
+    while y <= width as isize + quiet - 1 {
+        for x in -quiet..=(width as isize + quiet - 1) {
             let top = is_dark(x, y);
             let bot = is_dark(x, y + 1);
             let ch = match (top, bot) {
