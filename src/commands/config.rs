@@ -105,7 +105,7 @@ pub fn handle_config_command(action: Option<ConfigCommands>, config: &mut Config
             println!(
                 "Orchestrator Mode : {}",
                 if config.orchestrator_enabled {
-                    "Aktif (dibatasi 8 iterasi)"
+                    "Aktif (rencana + verifikasi sebelum jawaban akhir)"
                 } else {
                     "Nonaktif (hemat kuota)"
                 }

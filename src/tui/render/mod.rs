@@ -26,8 +26,8 @@ use home::render_home_view;
 use media::render_media_modal;
 use modals::{
     render_commands_modal, render_confirm_modal, render_connect_modal, render_language_modal,
-    render_models_modal, render_permissions_modal, render_sessions_modal, render_skills_modal,
-    render_sources_modal, render_usage_modal,
+    render_models_modal, render_permissions_modal, render_sessions_modal, render_settings_modal,
+    render_skills_modal, render_sources_modal, render_usage_modal,
 };
 
 #[allow(dead_code)]
@@ -182,6 +182,10 @@ pub(crate) fn ui(f: &mut Frame, app: &mut TuiApp) {
         render_language_modal(f, app, size);
     }
 
+    if app.show_settings_modal {
+        render_settings_modal(f, app, size);
+    }
+
     if app.pending_confirm.is_some() {
         render_confirm_modal(f, app, size);
     }
@@ -198,6 +202,7 @@ pub(crate) fn has_no_blocking_modal(app: &TuiApp) -> bool {
         && !app.show_skills_modal
         && !app.show_media_modal
         && !app.show_language_modal
+        && !app.show_settings_modal
         && app.pending_confirm.is_none()
 }
 

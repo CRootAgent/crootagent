@@ -144,7 +144,7 @@ pub struct Config {
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub temperature: Option<f32>,
-    /// Reasoning effort for thinking models ("off", "low", "medium", "high")
+    /// Reasoning effort for thinking models ("off", "low", "medium", "high", "xhigh")
     #[serde(default = "default_reasoning_effort")]
     pub reasoning_effort: Option<String>,
     /// Optional multi-step orchestrator mode (off by default to protect free-tier quotas)
@@ -329,7 +329,7 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Normalize configured reasoning effort ("low", "medium", "high"), or None when off/unset.
+    /// Normalize configured reasoning effort ("low", "medium", "high", "xhigh"), or None when off/unset.
     pub fn normalized_reasoning_effort(&self) -> Option<&'static str> {
         match self
             .reasoning_effort
@@ -340,6 +340,7 @@ impl Config {
             Some("low") => Some("low"),
             Some("medium") => Some("medium"),
             Some("high") => Some("high"),
+            Some("xhigh") => Some("xhigh"),
             _ => None,
         }
     }
@@ -1208,11 +1209,11 @@ impl Config {
             "reasoning_effort" | "reasoning" => {
                 match trimmed.to_ascii_lowercase().as_str() {
                     "" | "off" | "none" | "default" => self.reasoning_effort = None,
-                    "low" | "medium" | "high" => {
+                    "low" | "medium" | "high" | "xhigh" => {
                         self.reasoning_effort = Some(trimmed.to_ascii_lowercase());
                     }
                     _ => anyhow::bail!(
-                        "Reasoning effort '{}' tidak valid. Pilihan: off, low, medium, high.",
+                        "Reasoning effort '{}' tidak valid. Pilihan: off, low, medium, high, xhigh.",
                         trimmed
                     ),
                 }

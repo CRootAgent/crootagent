@@ -118,6 +118,7 @@ function Show-Step($pct, $msg) {
     Write-Host ("  [{0}] {1,3}%  {2}" -f $bar, $pct, $msg) -ForegroundColor Cyan
 }
 
+$prevProgress = $ProgressPreference
 try {
     Show-Step 20 "Preparing installation environment..."
     $installed = $false
@@ -144,10 +145,14 @@ try {
             if ($null -eq $exeFile) {
                 throw "lontar.exe not found inside downloaded archive."
             }
-            Copy-Item -Path $exeFile.FullName -Destination $BinaryPath -Force
+            try {
+                Copy-Item -Path $exeFile.FullName -Destination $BinaryPath -Force
+            } catch {
+                throw "Cannot overwrite $BinaryPath (close any running 'lontar' terminal first): $($_.Exception.Message)"
+            }
             $installed = $true
         } catch {
-            Write-Host "  [WARN] GitHub download failed: $($_.Exception.Message)" -ForegroundColor Yellow
+            Write-Host "  [WARN] GitHub install step failed: $($_.Exception.Message)" -ForegroundColor Yellow
             if (Get-Command cargo -ErrorAction SilentlyContinue) {
                 Show-Step 75 "Falling back to Cargo source build..."
                 if (Test-Path "crootagent\Cargo.toml") {
@@ -193,5 +198,6 @@ try {
     Write-Host "  Run 'lontar' (or open a new terminal) to launch Lontar CLI." -ForegroundColor Gray
     Write-Host ""
 } finally {
+    $ProgressPreference = $prevProgress
     Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
 }

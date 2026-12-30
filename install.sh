@@ -8,6 +8,7 @@ REPO="CRootAgent/crootagent"
 DEFAULT_INSTALL_DIR="$HOME/.local/bin"
 TARGET_DIR="${LONTAR_INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
 AUTO_YES=false
+CHOSEN_LANG="${LONTAR_LANG:-}"
 
 # Parse command line flags
 while [ "$#" -gt 0 ]; do
@@ -20,12 +21,17 @@ while [ "$#" -gt 0 ]; do
             TARGET_DIR="$2"
             shift 2
             ;;
+        --lang)
+            CHOSEN_LANG="$2"
+            shift 2
+            ;;
         -h|--help)
             echo "Usage: install.sh [OPTIONS]"
             echo ""
             echo "Options:"
             echo "  -y, --yes        Non-interactive mode (accept default choices)"
             echo "  --dir <PATH>     Custom install directory (default: ~/.local/bin)"
+            echo "  --lang <CODE>    Initial language (id, en, zh, es, hi, ar, pt, ru, ja, fr, de, ko)"
             echo "  -h, --help       Show this help message"
             exit 0
             ;;
@@ -142,6 +148,46 @@ case "$CHOICE" in
         exit 1
         ;;
 esac
+
+if [ -z "$CHOSEN_LANG" ]; then
+    CHOSEN_LANG="id"
+    if [ "$AUTO_YES" = false ] && { [ -t 0 ] || [ -e /dev/tty ]; }; then
+        echo -e "${BOLD}${WHITE}Choose interface & AI language (changeable anytime via /language):${RESET}"
+        echo ""
+        echo -e "  ${CYAN} 1${RESET}  Bahasa Indonesia [id] ${DIM}(default)${RESET}     ${CYAN} 7${RESET}  Portuguese (Português) [pt]"
+        echo -e "  ${CYAN} 2${RESET}  English [en]                      ${CYAN} 8${RESET}  Russian (Русский) [ru]"
+        echo -e "  ${CYAN} 3${RESET}  Chinese (中文) [zh]                ${CYAN} 9${RESET}  Japanese (日本語) [ja]"
+        echo -e "  ${CYAN} 4${RESET}  Spanish (Español) [es]            ${CYAN}10${RESET}  French (Français) [fr]"
+        echo -e "  ${CYAN} 5${RESET}  Hindi (हिन्दी) [hi]                 ${CYAN}11${RESET}  German (Deutsch) [de]"
+        echo -e "  ${CYAN} 6${RESET}  Arabic (العربية) [ar]              ${CYAN}12${RESET}  Korean (한국어) [ko]"
+        echo ""
+        lang_choice=""
+        if [ -t 0 ]; then
+            printf "  Select [1-12 or code, Enter = 1]: "
+            read -r lang_choice || lang_choice="1"
+        elif [ -e /dev/tty ]; then
+            printf "  Select [1-12 or code, Enter = 1]: " > /dev/tty
+            read -r lang_choice < /dev/tty || lang_choice="1"
+        fi
+        case "$(printf '%s' "$lang_choice" | tr '[:upper:]' '[:lower:]')" in
+            ""|1|id) CHOSEN_LANG="id" ;;
+            2|en) CHOSEN_LANG="en" ;;
+            3|zh) CHOSEN_LANG="zh" ;;
+            4|es) CHOSEN_LANG="es" ;;
+            5|hi) CHOSEN_LANG="hi" ;;
+            6|ar) CHOSEN_LANG="ar" ;;
+            7|pt) CHOSEN_LANG="pt" ;;
+            8|ru) CHOSEN_LANG="ru" ;;
+            9|ja) CHOSEN_LANG="ja" ;;
+            10|fr) CHOSEN_LANG="fr" ;;
+            11|de) CHOSEN_LANG="de" ;;
+            12|ko) CHOSEN_LANG="ko" ;;
+            *) CHOSEN_LANG="id" ;;
+        esac
+        echo -e "  ${GREEN}✔${RESET} Language set to ${WHITE}${CHOSEN_LANG}${RESET}."
+        echo ""
+    fi
+fi
 
 # 3. Detect Platform and Architecture
 OS="$(uname -s)"
@@ -264,6 +310,7 @@ sleep 0.15
 
 render_bar 90 "Configuring execution permissions (90%)" "$(next_frame)"
 chmod +x "$TARGET_BIN"
+"$TARGET_BIN" config language "$CHOSEN_LANG" >/dev/null 2>&1 || true
 sleep 0.15
 
 render_bar 100 "Finalizing Lontar installation (100%)" "$(next_frame)"
@@ -271,7 +318,7 @@ sleep 0.2
 
 # Clear line and print final success status
 printf "\r                                                                                    \r"
-echo -e "  ${GREEN}✔${RESET} ${BOLD}Installed Lontar successfully to ${WHITE}${TARGET_BIN}${RESET}!"
+echo -e "  ${GREEN}✔${RESET} ${BOLD}Installed Lontar successfully to ${WHITE}${TARGET_BIN}${RESET} ${DIM}(lang: ${CHOSEN_LANG})${RESET}!"
 echo ""
 
 # 5. Check PATH & instructions

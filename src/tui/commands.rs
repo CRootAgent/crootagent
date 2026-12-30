@@ -32,7 +32,8 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem { group: "NotebookLM", name: "Generate Study Guide", shortcut: "/study-guide", action: "study_guide" },
     PaletteItem { group: "NotebookLM", name: "Generate PRD", shortcut: "/prd", action: "prd" },
     PaletteItem { group: "NotebookLM", name: "Generate Tasklist", shortcut: "/tasklist", action: "tasklist" },
-    PaletteItem { group: "System", name: "Language & Settings (Bahasa / UI)", shortcut: "/language", action: "language_ui" },
+    PaletteItem { group: "System", name: "Pengaturan Lontar (Reasoning, Temp, Failover)", shortcut: "/settings", action: "settings_ui" },
+    PaletteItem { group: "System", name: "Language (Bahasa / UI)", shortcut: "/language", action: "language_ui" },
     PaletteItem { group: "System", name: "Retry / regenerate last response", shortcut: "/retry", action: "retry_last" },
     PaletteItem { group: "System", name: "Edit last user prompt", shortcut: "/edit", action: "edit_last" },
     PaletteItem { group: "System", name: "Undo last AI file edit", shortcut: "/undo", action: "undo_file" },
@@ -242,7 +243,7 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
     },
     SlashCommandDef {
         name: "/settings",
-        description: "Buka pengaturan bahasa, izin lokal, & konfigurasi",
+        description: "Buka pengaturan reasoning, temperature, orchestrator, failover, & bahasa",
         example: "/settings",
     },
     SlashCommandDef {

@@ -924,12 +924,13 @@ pub async fn fetch_remote_models(
 static ACTIVE_REASONING_EFFORT: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
-/// Set active reasoning effort for outgoing provider requests (0=off, 1=low, 2=medium, 3=high).
+/// Set active reasoning effort for outgoing provider requests (0=off, 1=low, 2=medium, 3=high, 4=xhigh).
 pub fn set_active_reasoning_effort(effort: Option<&str>) {
     let code = match effort.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => 1,
         Some("medium") => 2,
         Some("high") => 3,
+        Some("xhigh") => 4,
         _ => 0,
     };
     ACTIVE_REASONING_EFFORT.store(code, std::sync::atomic::Ordering::Relaxed);
@@ -940,6 +941,7 @@ pub fn active_reasoning_effort() -> Option<&'static str> {
         1 => Some("low"),
         2 => Some("medium"),
         3 => Some("high"),
+        4 => Some("xhigh"),
         _ => None,
     }
 }
@@ -949,6 +951,7 @@ fn effort_to_budget(effort: &str) -> Option<u64> {
         "low" => Some(1024),
         "medium" => Some(4096),
         "high" => Some(8192),
+        "xhigh" => Some(16384),
         _ => None,
     }
 }
@@ -961,19 +964,38 @@ pub fn apply_openai_reasoning_effort(
     effort: Option<&str>,
 ) {
     let Some(eff) = effort else { return };
-    if !matches!(eff, "low" | "medium" | "high") {
+    if !matches!(eff, "low" | "medium" | "high" | "xhigh") {
         return;
     }
     let m = model.to_ascii_lowercase();
     let supports = match provider_name {
         "openai" => {
-            m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.starts_with("gpt-5")
+            m.starts_with("o1")
+                || m.starts_with("o3")
+                || m.starts_with("o4")
+                || m.starts_with("gpt-5")
+                || m.contains("codex")
         }
-        "openrouter" => m.contains("o1") || m.contains("o3") || m.contains("r1") || m.contains("reason"),
+        "openrouter" => {
+            m.contains("o1")
+                || m.contains("o3")
+                || m.contains("o4")
+                || m.contains("r1")
+                || m.contains("reason")
+                || m.contains("gpt-5")
+                || m.contains("qwq")
+        }
+        "groq" => m.contains("gpt-oss") || m.contains("deepseek-r1") || m.contains("qwq"),
         _ => false,
     };
     if supports {
-        body["reasoning_effort"] = serde_json::json!(eff);
+        // Older OpenAI/OpenRouter/Groq reasoning models cap at "high"; send "xhigh" only on gpt-5.
+        let wire_effort = if eff == "xhigh" && !m.contains("gpt-5") {
+            "high"
+        } else {
+            eff
+        };
+        body["reasoning_effort"] = serde_json::json!(wire_effort);
     }
 }
 
@@ -1010,7 +1032,12 @@ pub fn apply_anthropic_reasoning_effort(
     let Some(eff) = effort else { return };
     let Some(budget) = effort_to_budget(eff) else { return };
     let m = model.to_ascii_lowercase();
-    if m.contains("3-7") || m.contains("3.7") || m.contains("sonnet-4") || m.contains("opus-4") {
+    if m.contains("3-7")
+        || m.contains("3.7")
+        || m.contains("sonnet-4")
+        || m.contains("opus-4")
+        || m.contains("haiku-4")
+    {
         body["thinking"] = serde_json::json!({
             "type": "enabled",
             "budget_tokens": budget

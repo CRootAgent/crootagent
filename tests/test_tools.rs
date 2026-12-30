@@ -776,3 +776,129 @@ fn test_contextual_tool_pruning_and_kv_cache_tool_output_cap() {
     assert!(snap.contains("src/"));
     assert!(snap.contains("Cargo.toml"));
 }
+
+#[tokio::test]
+async fn test_write_file_append_and_line_word_counts() {
+    use lontar::tools::write_file::WriteFileTool;
+
+    let dir = tempdir().unwrap();
+    let novel = dir.path().join("bab1.md");
+    let writer = WriteFileTool;
+
+    // 1. Initial write returns line & word counts
+    let out1 = writer
+        .execute(&json!({
+            "path": novel.to_str().unwrap(),
+            "content": "# Bab 1\nHujan turun di Bandung.\n"
+        }))
+        .await
+        .unwrap();
+    assert!(out1.contains("2 baris"), "got: {}", out1);
+    assert!(out1.contains("7 kata"), "got: {}", out1);
+
+    // 2. Append adds to end without overwriting and returns cumulative totals
+    let out2 = writer
+        .execute(&json!({
+            "path": novel.to_str().unwrap(),
+            "content": "Lampu jalan mulai menyala.\nLangkahnya berhenti.\n",
+            "append": true
+        }))
+        .await
+        .unwrap();
+    assert!(out2.contains("4 baris"), "got: {}", out2);
+    assert!(out2.contains("13 kata"), "got: {}", out2);
+
+    let disk = std::fs::read_to_string(&novel).unwrap();
+    assert_eq!(
+        disk,
+        "# Bab 1\nHujan turun di Bandung.\nLampu jalan mulai menyala.\nLangkahnya berhenti.\n"
+    );
+
+    // 3. Edit reports resulting line & word counts too
+    let edit = EditFileTool;
+    let out3 = edit
+        .execute(&json!({
+            "path": novel.to_str().unwrap(),
+            "target": "Langkahnya berhenti.",
+            "replacement": "Langkahnya berhenti di depan gerbang."
+        }))
+        .await
+        .unwrap();
+    assert!(out3.contains("4 baris"), "got: {}", out3);
+    assert!(out3.contains("16 kata"), "got: {}", out3);
+
+    // 4. Append auto-inserts newline if existing file had no trailing newline
+    let no_nl = dir.path().join("no_nl.md");
+    std::fs::write(&no_nl, "Baris satu").unwrap();
+    writer
+        .execute(&json!({
+            "path": no_nl.to_str().unwrap(),
+            "content": "Baris dua",
+            "append": true
+        }))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&no_nl).unwrap(), "Baris satu\nBaris dua");
+}
+
+#[tokio::test]
+async fn test_read_file_non_utf8_binary_and_rule_protection() {
+    use lontar::agent::Agent;
+    use lontar::session::ChatMessage;
+    use lontar::tools::read_file::ReadFileTool;
+
+    let dir = tempdir().unwrap();
+    let reader = ReadFileTool;
+
+    // Non-UTF-8 (Latin-1 / CP-1252) text file must decode lossily without crashing
+    let latin1_path = dir.path().join("notes_win.txt");
+    std::fs::write(&latin1_path, b"Caf\xe9 Lontar\r\nBaris 2\r\n").unwrap();
+    let out = reader
+        .execute(&json!({ "path": latin1_path.to_str().unwrap() }))
+        .await
+        .unwrap();
+    assert!(out.contains("Lontar") && out.contains("Baris 2"));
+
+    // Binary file with NUL bytes returns a clear error instead of UTF-8 panic/gibberish
+    let bin_path = dir.path().join("sample.bin");
+    std::fs::write(&bin_path, b"\x7fELF\x00\x01\x02\x00binary").unwrap();
+    let err = reader
+        .execute(&json!({ "path": bin_path.to_str().unwrap() }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("berkas biner"), "got: {}", err);
+
+    // RULES.md auto-loaded + head/tail preserved when >24k chars
+    let big_rules = format!(
+        "ATURAN_ATAS_WAJIB\n{}\nATURAN_BAWAH_WAJIB",
+        "x".repeat(26_000)
+    );
+    std::fs::write(dir.path().join("RULES.md"), &big_rules).unwrap();
+    let (fname, body) = Agent::load_project_instructions(dir.path()).unwrap();
+    assert_eq!(fname, "RULES.md");
+    assert!(body.contains("ATURAN_ATAS_WAJIB"));
+    assert!(body.contains("ATURAN_BAWAH_WAJIB"));
+
+    // prune_old_tool_outputs preserves read_file output of aturan/rules files while pruning normal outputs
+    let mut msgs = vec![
+        ChatMessage::tool_response(
+            "t1".to_string(),
+            format!(
+                "--- Menampilkan baris 1-80 dari total 80 baris di 'aturan_novel.md' ---\n{}",
+                "A".repeat(4_000)
+            ),
+        ),
+        ChatMessage::tool_response(
+            "t2".to_string(),
+            format!(
+                "--- Menampilkan baris 1-80 dari total 80 baris di 'build.log' ---\n{}",
+                "B".repeat(4_000)
+            ),
+        ),
+        ChatMessage::user("lanjut"),
+    ];
+    let pruned = Agent::prune_old_tool_outputs(&mut msgs, 1);
+    assert_eq!(pruned, 1);
+    assert!(msgs[0].content.as_deref().unwrap().len() > 4_000);
+    assert!(msgs[1].content.as_deref().unwrap().contains("Output tool diringkas"));
+}

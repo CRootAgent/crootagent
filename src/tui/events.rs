@@ -903,7 +903,8 @@ pub async fn run_tui_with_media(
                     || app.show_permissions_modal
                     || app.show_usage_modal
                     || app.show_media_modal
-                    || app.show_language_modal;
+                    || app.show_language_modal
+                    || app.show_settings_modal;
                 if app.is_loading && !any_modal_open {
                     match (key.modifiers, key.code) {
                         (KeyModifiers::CONTROL, KeyCode::Char('p')) => {
@@ -1297,6 +1298,9 @@ pub async fn run_tui_with_media(
                                     }
                                     "language_ui" => {
                                         app.open_language_modal();
+                                    }
+                                    "settings_ui" => {
+                                        app.open_settings_modal();
                                     }
                                     "compact_ctx" => {
                                         active_task = Some(spawn_compact_task(task_tx.clone(), &mut app));
@@ -2003,6 +2007,34 @@ pub async fn run_tui_with_media(
                     continue;
                 }
 
+                // Modal 11: Settings Modal (/settings)
+                if app.show_settings_modal {
+                    match (key.modifiers, key.code) {
+                        (_, KeyCode::Esc) => {
+                            app.show_settings_modal = false;
+                        }
+                        (_, KeyCode::Up) | (_, KeyCode::Char('k')) => {
+                            app.selected_settings_index =
+                                app.selected_settings_index.saturating_sub(1);
+                        }
+                        (_, KeyCode::Down) | (_, KeyCode::Char('j')) => {
+                            app.selected_settings_index = (app.selected_settings_index + 1)
+                                .min(TuiApp::SETTINGS_ROW_COUNT - 1);
+                        }
+                        (_, KeyCode::Left) | (_, KeyCode::Char('h')) => {
+                            app.cycle_settings_row(-1);
+                        }
+                        (_, KeyCode::Right)
+                        | (_, KeyCode::Char('l'))
+                        | (_, KeyCode::Enter)
+                        | (_, KeyCode::Char(' ')) => {
+                            app.cycle_settings_row(1);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
                 // Normal Mode Key Handling
                 match (key.modifiers, key.code) {
                     // Only Ctrl+C quits! Esc does NOT quit!
@@ -2319,19 +2351,19 @@ pub async fn run_tui_with_media(
                                 });
                             } else if trimmed == "/mcp" || trimmed.starts_with("/mcp ") {
                                 active_task = Some(spawn_mcp_sync_task(task_tx.clone(), &mut app));
+                            } else if trimmed == "/settings" {
+                                app.open_settings_modal();
                             } else if trimmed == "/language"
                                 || trimmed.starts_with("/language ")
                                 || trimmed == "/bahasa"
                                 || trimmed.starts_with("/bahasa ")
                                 || trimmed == "/lang"
                                 || trimmed.starts_with("/lang ")
-                                || trimmed == "/settings"
                             {
                                 let arg = trimmed
                                     .strip_prefix("/language")
                                     .or_else(|| trimmed.strip_prefix("/bahasa"))
                                     .or_else(|| trimmed.strip_prefix("/lang"))
-                                    .or_else(|| trimmed.strip_prefix("/settings"))
                                     .unwrap_or("")
                                     .trim();
                                 if arg.is_empty() {
@@ -3959,6 +3991,7 @@ pub async fn run_tui_with_media(
                     && !app.show_skills_modal
                     && !app.show_media_modal
                     && !app.show_language_modal
+                    && !app.show_settings_modal
                 {
                     app.handle_pasted_input(&raw);
                 }

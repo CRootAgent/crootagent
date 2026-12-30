@@ -314,3 +314,26 @@ fn test_config_mcp_compaction_and_unix_permissions() {
     assert!(reloaded.sandbox_shell);
     assert_eq!(reloaded.mcp_servers.get("github").unwrap().command, "npx");
 }
+
+#[test]
+fn test_reasoning_effort_xhigh_and_settings_roundtrip() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("reasoning.toml");
+
+    let mut cfg = Config::default_without_env();
+    assert_eq!(cfg.normalized_reasoning_effort(), Some("high"));
+
+    cfg.set_value_in_memory("reasoning_effort", "xhigh").unwrap();
+    assert_eq!(cfg.normalized_reasoning_effort(), Some("xhigh"));
+    cfg.set_value_in_memory("orchestrator_enabled", "true").unwrap();
+    assert!(cfg.orchestrator_enabled);
+    assert!(cfg.set_value_in_memory("reasoning_effort", "ultra").is_err());
+
+    cfg.save_to(&cfg_path).unwrap();
+    let reloaded = Config::load_persisted_from(&cfg_path).unwrap();
+    assert_eq!(reloaded.normalized_reasoning_effort(), Some("xhigh"));
+    assert!(reloaded.orchestrator_enabled);
+
+    cfg.set_value_in_memory("reasoning_effort", "off").unwrap();
+    assert_eq!(cfg.normalized_reasoning_effort(), None);
+}

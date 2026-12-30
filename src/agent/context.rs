@@ -83,6 +83,29 @@ impl Agent {
     /// Condense large historical `tool` outputs (older than `keep_recent` messages) while
     /// preserving the first header lines (file path / match count / truncation notice) and tail
     /// so deep-research findings remain traceable.
+    fn is_protected_rule_tool_output(content: &str) -> bool {
+        let first_line = content.lines().next().unwrap_or("").to_ascii_lowercase();
+        if !first_line.starts_with("--- menampilkan baris") {
+            return false;
+        }
+        [
+            "lontar.md",
+            "agents.md",
+            "claude.md",
+            "rules",
+            "aturan",
+            "guideline",
+            "pedoman",
+            "standar",
+            "instruction",
+            "cursorrules",
+            "spec.md",
+            "prd.md",
+        ]
+        .iter()
+        .any(|kw| first_line.contains(kw))
+    }
+
     pub fn prune_old_tool_outputs(messages: &mut [ChatMessage], keep_recent: usize) -> usize {
         if messages.len() <= keep_recent {
             return 0;
@@ -92,7 +115,12 @@ impl Agent {
         for msg in &mut messages[..cutoff] {
             if msg.role == "tool" {
                 if let Some(content) = &msg.content {
-                    if content.len() > 1_600 {
+                    let threshold = if Self::is_protected_rule_tool_output(content) {
+                        16_000
+                    } else {
+                        1_600
+                    };
+                    if content.len() > threshold {
                         let header: String = content
                             .lines()
                             .take(6)

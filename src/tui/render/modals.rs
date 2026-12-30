@@ -1430,3 +1430,186 @@ pub(crate) fn render_language_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
         chunks[3],
     );
 }
+
+pub(crate) fn render_settings_modal(f: &mut Frame, app: &TuiApp, area: Rect) {
+    let cfg = &app.agent.config;
+    let modal_w = 72.min(area.width.saturating_sub(4)).max(44);
+    let modal_h = 19.min(area.height.saturating_sub(2)).max(13);
+    let x = (area.width.saturating_sub(modal_w)) / 2;
+    let y = (area.height.saturating_sub(modal_h)) / 2;
+    let modal_area = Rect::new(x, y, modal_w, modal_h);
+
+    f.render_widget(Clear, modal_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(HIGHLIGHT_PEACH))
+        .style(Style::default().bg(BG_MODAL));
+    let inner = block.inner(modal_area);
+    f.render_widget(block, modal_area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(9),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .margin(1)
+        .split(inner);
+
+    let header_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(20), Constraint::Length(6)])
+        .split(chunks[0]);
+
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Pengaturan Lontar (Settings)",
+            Style::default().fg(TEXT_PRIMARY).add_modifier(Modifier::BOLD),
+        ))),
+        header_chunks[0],
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled("esc", Style::default().fg(TEXT_DIM))))
+            .alignment(Alignment::Right),
+        header_chunks[1],
+    );
+
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_text(
+                "Tersimpan langsung ke config.toml; berlaku di giliran berikutnya.",
+                chunks[1].width as usize,
+            ),
+            Style::default().fg(TEXT_MUTED),
+        ))),
+        chunks[1],
+    );
+
+    let reasoning_val = cfg.normalized_reasoning_effort().unwrap_or("off").to_string();
+    let temp_val = cfg
+        .temperature
+        .map(|t| format!("{:.2}", t))
+        .unwrap_or_else(|| "default".to_string());
+    let orch_val = if cfg.orchestrator_enabled { "ON" } else { "OFF" }.to_string();
+    let failover_val = if cfg.auto_failover { "ON" } else { "OFF" }.to_string();
+    let notify_val = if cfg.notify_on_complete { "ON" } else { "OFF" }.to_string();
+    let iter_val = cfg.max_iterations.to_string();
+    let ctx_val = cfg
+        .context_window
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "auto".to_string());
+    let perm_val = cfg.permission_mode.as_str().to_string();
+    let lang_val = format!("{} [{}]", app.ui_lang().menu_label(), app.ui_lang().code());
+
+    let rows: [(&str, String, &str); TuiApp::SETTINGS_ROW_COUNT] = [
+        (
+            "Reasoning Effort",
+            reasoning_val,
+            "Kedalaman berpikir: off / low (1k) / medium (4k) / high (8k) / xhigh (16k).",
+        ),
+        (
+            "Temperature",
+            temp_val,
+            "Acak jawaban (0.0 ketat untuk kode/audit; diabaikan model reasoning o1/o3/o4).",
+        ),
+        (
+            "Orchestrator Mode",
+            orch_val,
+            "Susun rencana internal & verifikasi hasil sebelum jawaban akhir.",
+        ),
+        (
+            "Auto-Failover",
+            failover_val,
+            "Pindah provider otomatis saat HTTP 429/timeout. Matikan agar model tidak turun kelas.",
+        ),
+        (
+            "Notifikasi Audio/OS",
+            notify_val,
+            "Bunyi & banner kustom saat selesai, failover, atau error.",
+        ),
+        (
+            "Max Iterations",
+            iter_val,
+            "Batas langkah tool-call per tugas (25 / 50 / 100 / 150).",
+        ),
+        (
+            "Context Window",
+            ctx_val,
+            "Batas token manual untuk API 32k (auto / 32768 / 65536 / 131072).",
+        ),
+        (
+            "Permission Mode",
+            perm_val,
+            "Tingkat konfirmasi HITL sebelum edit/perintah shell.",
+        ),
+        (
+            "Bahasa / Language",
+            lang_val,
+            "Tekan Enter untuk membuka daftar bahasa antarmuka & balasan AI.",
+        ),
+    ];
+
+    let row_w = chunks[2].width as usize;
+    let mut items = Vec::with_capacity(rows.len());
+    for (idx, (label, val, _desc)) in rows.iter().enumerate() {
+        let is_selected = idx == app.selected_settings_index;
+        let val_display = if idx == 8 {
+            format!("{}  >", val)
+        } else {
+            format!("< {} >", val)
+        };
+        let pad = row_w.saturating_sub(label.chars().count() + val_display.chars().count() + 4);
+        if is_selected {
+            let line = format!(" {} {}{} ", label, " ".repeat(pad), val_display);
+            items.push(ListItem::new(Line::from(Span::styled(
+                truncate_text(&line, row_w),
+                Style::default()
+                    .bg(HIGHLIGHT_PEACH)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            ))));
+        } else {
+            let val_color = match val.as_str() {
+                "ON" => COLOR_STUDY,
+                "OFF" => TEXT_MUTED,
+                _ => ACCENT_ORANGE,
+            };
+            items.push(ListItem::new(Line::from(vec![
+                Span::styled(format!(" {} ", label), Style::default().fg(TEXT_PRIMARY)),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(format!("{} ", val_display), Style::default().fg(val_color)),
+            ])));
+        }
+    }
+
+    f.render_widget(List::new(items), chunks[2]);
+
+    let active_desc = rows
+        .get(app.selected_settings_index)
+        .map(|r| r.2)
+        .unwrap_or("");
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_text(active_desc, chunks[3].width as usize),
+            Style::default().fg(TEXT_MUTED),
+        ))),
+        chunks[3],
+    );
+
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("↑/↓ ", Style::default().fg(HIGHLIGHT_PEACH).add_modifier(Modifier::BOLD)),
+            Span::styled("pilih  ", Style::default().fg(TEXT_DIM)),
+            Span::styled("←/→ / enter ", Style::default().fg(COLOR_STUDY).add_modifier(Modifier::BOLD)),
+            Span::styled("ubah  ", Style::default().fg(TEXT_DIM)),
+            Span::styled("esc ", Style::default().fg(TEXT_PRIMARY)),
+            Span::styled("tutup", Style::default().fg(TEXT_DIM)),
+        ])),
+        chunks[4],
+    );
+}

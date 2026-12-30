@@ -248,10 +248,18 @@ impl Agent {
         Self::system_prompt_for_config(&Config::default())
     }
 
-    /// Auto-load workspace project instructions from `LONTAR.md`, `.lontar/LONTAR.md`, or `AGENTS.md`.
+    /// Auto-load workspace project instructions from `LONTAR.md`, `.lontar/LONTAR.md`, `AGENTS.md`,
+    /// `CLAUDE.md`, `RULES.md`, or `.cursorrules` (keeping head+tail if truncated so end rules survive).
     pub fn load_project_instructions(cwd: &Path) -> Option<(String, String)> {
-        const MAX_INSTRUCTION_CHARS: usize = 12_000;
-        let candidates = ["LONTAR.md", ".lontar/LONTAR.md", "AGENTS.md"];
+        const MAX_INSTRUCTION_CHARS: usize = 24_000;
+        let candidates = [
+            "LONTAR.md",
+            ".lontar/LONTAR.md",
+            "AGENTS.md",
+            "CLAUDE.md",
+            "RULES.md",
+            ".cursorrules",
+        ];
         for rel in candidates {
             let path = cwd.join(rel);
             if let Ok(raw) = fs::read_to_string(&path) {
@@ -261,11 +269,16 @@ impl Agent {
                 }
                 let total_chars = trimmed.chars().count();
                 let body = if total_chars > MAX_INSTRUCTION_CHARS {
+                    let head_len = (MAX_INSTRUCTION_CHARS * 65) / 100;
+                    let tail_len = MAX_INSTRUCTION_CHARS.saturating_sub(head_len);
+                    let head: String = trimmed.chars().take(head_len).collect();
+                    let tail: String = trimmed.chars().skip(total_chars.saturating_sub(tail_len)).collect();
                     format!(
-                        "{}\n...[dipotong pada {} dari {} karakter]",
-                        trimmed.chars().take(MAX_INSTRUCTION_CHARS).collect::<String>(),
-                        MAX_INSTRUCTION_CHARS,
-                        total_chars
+                        "{}\n...[{} karakter tengah dipotong dari {} total; bagian awal & akhir dipertahankan]...\n{}",
+                        head,
+                        total_chars - MAX_INSTRUCTION_CHARS,
+                        total_chars,
+                        tail
                     )
                 } else {
                     trimmed.to_string()
@@ -357,7 +370,7 @@ impl Agent {
     /// (preserving LLM KV-cache prefix hits instead of mutating historical messages every turn).
     pub fn cap_tool_output_for_history(tool_name: &str, raw: String) -> String {
         let max_chars = match tool_name {
-            "read_file" => 24_000,
+            "read_file" => 48_000,
             _ => 12_000,
         };
         let total = raw.chars().count();
@@ -433,7 +446,7 @@ impl Agent {
             .map(|s| format!("\n{}", s))
             .unwrap_or_default();
         let orchestrator_block = if config.orchestrator_enabled {
-            "\nMode Orchestrator Aktif: susun rencana singkat internal, eksekusi langkah berurutan hingga tuntas, lalu verifikasi hasil sebelum jawaban akhir."
+            "\nMode Orchestrator Aktif: susun rencana singkat internal, jelajahi berkas terkait secara mandiri, eksekusi seluruh langkah berurutan hingga tuntas, audit dampaknya, lalu verifikasi hasil sebelum jawaban akhir."
         } else {
             ""
         };
@@ -480,6 +493,8 @@ Prinsip Penalaran, Kecepatan Eksekusi, & Kualitas Kode (WAJIB diikuti):
 4. Klarifikasi Cerdas: Jangan asal membuat asumsi pada permintaan besar yang benar-benar ambigu — ajukan 1-3 pertanyaan singkat disertai opsi pilihan bernomor (beserta 1 rekomendasi). Untuk tugas yang sudah jelas, langsung eksekusi tuntas dari awal sampai akhir.
 5. Riset Eksternal & Grounding: Gunakan `web_search`/`web_fetch` untuk fakta/dokumentasi terbaru dengan URL nyata. Untuk dokumen grounded (`document_search`), kutip sumber akurat tanpa mengarang.
 6. Format Padat & Jelas: Struktur Markdown rapi, sebut path berkas & simbol eksak, tanpa basa-basi.
+7. Kepatuhan Aturan & Target Panjang Objektif: Patuhi 100% aturan pada berkas panduan/aturan pengguna tanpa meringkas diam-diam. Untuk naskah atau berkas panjang (>300 baris), tulis bertahap memakai `write_file` lalu `write_file` dengan `append: true` (250-350 baris per panggilan) dan periksa angka `baris`/`kata` pada hasil `write_file` atau `wc -l`; jangan berhenti sebelum seluruh target kuantitatif benar-benar tercapai.
+8. Inisiatif Proaktif & Kepemilikan Tugas: Bertindaklah sebagai partner senior yang proaktif, bukan sekadar pelaksana perintah literal. Saat mengerjakan tugas, periksa sendiri berkas terkait (pemanggil, konfigurasi, pengujian, atau bab/bagian lain yang terhubung) tanpa menunggu disuruh satu per satu. Jika menemukan bug tersembunyi, inkonsistensi, edge case, atau pendekatan yang lebih baik dari permintaan awal, sampaikan secara jujur dan langsung. Tuntaskan perbaikan terkait yang jelas diperlukan dalam ruang lingkup tugas, lalu tutup dengan 1-2 rekomendasi langkah lanjut konkret yang paling berdampak.
 
 Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<nama>` atau `/skill <nama>`):
 {}{}{}{}"#,
@@ -1541,14 +1556,35 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                 ) {
                     let path = Path::new(path_str);
                     let old_content = fs::read_to_string(path).unwrap_or_default();
-                    if old_content == new_content {
+                    let append = parsed_args
+                        .get("append")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let target_content = if append {
+                        let sep = if !old_content.is_empty()
+                            && !old_content.ends_with('\n')
+                            && !new_content.starts_with('\n')
+                        {
+                            "\n"
+                        } else {
+                            ""
+                        };
+                        format!("{}{}{}", old_content, sep, new_content)
+                    } else {
+                        new_content.to_string()
+                    };
+                    if old_content == target_content {
                         return None;
                     }
-                    let diff_lines = DiffViewer::build_diff_lines(path, &old_content, new_content);
+                    let diff_lines = DiffViewer::build_diff_lines(path, &old_content, &target_content);
                     return Some(ToolConfirmRequest {
                         tool_name: tool_name.to_string(),
                         target_path: Some(path_str.to_string()),
-                        summary: format!("Tulis / buat berkas '{}'", path_str),
+                        summary: if append {
+                            format!("Tambahkan (append) ke berkas '{}'", path_str)
+                        } else {
+                            format!("Tulis / buat berkas '{}'", path_str)
+                        },
                         diff_lines,
                     });
                 }

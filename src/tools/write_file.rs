@@ -15,7 +15,7 @@ impl Tool for WriteFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Membuat atau menimpa file dengan konten yang diberikan. Otomatis membuat direktori induk jika belum ada."
+        "Membuat, menimpa, atau menambahkan teks di akhir file (append: true untuk file panjang bertahap). Otomatis membuat direktori induk dan mengembalikan jumlah baris serta kata total."
     }
 
     fn parameters(&self) -> Value {
@@ -28,11 +28,15 @@ impl Tool for WriteFileTool {
                 },
                 "content": {
                     "type": "string",
-                    "description": "Konten teks lengkap yang akan ditulis ke file"
+                    "description": "Konten teks yang akan ditulis (atau ditambahkan di akhir file bila append: true)"
                 },
                 "overwrite": {
                     "type": "boolean",
-                    "description": "Boleh menimpa jika file sudah ada (default: true)"
+                    "description": "Boleh menimpa jika file sudah ada saat append false (default: true)"
+                },
+                "append": {
+                    "type": "boolean",
+                    "description": "Tambahkan content ke akhir file tanpa menimpa isi lama (default: false; gunakan untuk menulis dokumen/novel panjang bertahap)"
                 }
             },
             "required": ["path", "content"]
@@ -59,11 +63,33 @@ impl Tool for WriteFileTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
 
+        let append = args
+            .get("append")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         let path = Path::new(path_str);
 
-        if path.exists() && !overwrite {
+        if path.exists() && !overwrite && !append {
             anyhow::bail!("File '{}' sudah ada dan overwrite diset ke false.", path_str);
         }
+
+        let final_content = if append && path.exists() {
+            let existing = fs::read_to_string(path)
+                .with_context(|| format!("Gagal membaca file '{}' sebelum append", path_str))?;
+            let need_nl = !existing.is_empty()
+                && !existing.ends_with('\n')
+                && !content.starts_with('\n');
+            let mut combined = String::with_capacity(existing.len() + content.len() + usize::from(need_nl));
+            combined.push_str(&existing);
+            if need_nl {
+                combined.push('\n');
+            }
+            combined.push_str(content);
+            combined
+        } else {
+            content.to_string()
+        };
 
         let parent_dir = path
             .parent()
@@ -77,11 +103,11 @@ impl Tool for WriteFileTool {
         // Atomic write via sibling temporary file to prevent partial/corrupted writes
         let tmp_name = format!(".lontar_tmp_{}", Uuid::new_v4());
         let tmp_path = parent_dir.join(tmp_name);
-        fs::write(&tmp_path, content)
+        fs::write(&tmp_path, &final_content)
             .with_context(|| format!("Gagal menulis berkas sementara untuk '{}'", path_str))?;
 
         if let Err(rename_err) = fs::rename(&tmp_path, path) {
-            let fallback_res = fs::write(path, content);
+            let fallback_res = fs::write(path, &final_content);
             let _ = fs::remove_file(&tmp_path);
             fallback_res.with_context(|| {
                 format!(
@@ -91,6 +117,25 @@ impl Tool for WriteFileTool {
             })?;
         }
 
-        Ok(format!("Berhasil menulis {} byte ke '{}'", content.len(), path_str))
+        let total_lines = final_content.lines().count();
+        let total_words = final_content.split_whitespace().count();
+        if append {
+            Ok(format!(
+                "Berhasil menambahkan {} byte ke '{}' (total: {} byte, {} baris, {} kata)",
+                content.len(),
+                path_str,
+                final_content.len(),
+                total_lines,
+                total_words
+            ))
+        } else {
+            Ok(format!(
+                "Berhasil menulis {} byte ({} baris, {} kata) ke '{}'",
+                final_content.len(),
+                total_lines,
+                total_words,
+                path_str
+            ))
+        }
     }
 }

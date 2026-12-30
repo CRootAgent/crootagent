@@ -109,20 +109,33 @@ impl Tool for ReadFileTool {
                 }
                 (total_lines, actual_end, hit_byte_cap, body)
             } else {
-                use std::io::{BufRead, BufReader};
+                use std::io::{BufRead, BufReader, Read};
+                // Quick binary check on first 8 KiB to avoid gibberish or UTF-8 failures
+                {
+                    let mut probe = fs::File::open(path)
+                        .with_context(|| format!("Gagal membaca file '{}'", path_owned))?;
+                    let mut sample = [0u8; 8192];
+                    let n = probe.read(&mut sample).unwrap_or(0);
+                    if sample[..n].contains(&0) {
+                        anyhow::bail!(
+                            "File '{}' terdeteksi sebagai berkas biner (mengandung byte NUL). Gunakan `media_inspect` untuk media atau `run_command` untuk inspeksi biner.",
+                            path_owned
+                        );
+                    }
+                }
                 let file = fs::File::open(path)
                     .with_context(|| format!("Gagal membaca file '{}'", path_owned))?;
                 let mut reader = BufReader::with_capacity(64 * 1024, file);
                 let target_end = requested_end.unwrap_or_else(|| start.saturating_add(DEFAULT_MAX_LINES));
-                let mut line_buf = String::new();
+                let mut raw_buf = Vec::new();
                 let mut total_lines = 0usize;
                 let mut actual_end = start;
                 let mut hit_byte_cap = false;
                 let mut body = String::new();
                 loop {
-                    line_buf.clear();
+                    raw_buf.clear();
                     let n = reader
-                        .read_line(&mut line_buf)
+                        .read_until(b'\n', &mut raw_buf)
                         .with_context(|| format!("Gagal membaca file '{}'", path_owned))?;
                     if n == 0 {
                         break;
@@ -130,7 +143,8 @@ impl Tool for ReadFileTool {
                     let line_idx = total_lines;
                     total_lines += 1;
                     if line_idx >= start && line_idx < target_end && !hit_byte_cap {
-                        let clean = line_buf.trim_end_matches(&['\r', '\n'][..]);
+                        let decoded = String::from_utf8_lossy(&raw_buf);
+                        let clean = decoded.trim_end_matches(&['\r', '\n'][..]);
                         let formatted = format!("{:4}: {}\n", line_idx + 1, clean);
                         if actual_end > start && body.len() + formatted.len() > MAX_OUTPUT_BYTES {
                             hit_byte_cap = true;

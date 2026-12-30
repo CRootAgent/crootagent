@@ -386,16 +386,18 @@ impl Tool for EditFileTool {
             return Err(e).with_context(|| format!("Gagal memindahkan perubahan atomik ke '{}'", path_str));
         }
 
+        let total_lines = new_content.lines().count();
+        let total_words = new_content.split_whitespace().count();
         let preview = compact_diff_preview(&content, &new_content);
         if preview.is_empty() {
             Ok(format!(
-                "Berhasil mengganti {} kemunculan target pada '{}' (isi tidak berubah).",
-                occurrences, path_str
+                "Berhasil mengganti {} kemunculan target pada '{}' (isi tidak berubah; {} baris, {} kata).",
+                occurrences, path_str, total_lines, total_words
             ))
         } else {
             Ok(format!(
-                "Berhasil mengganti {} kemunculan pada '{}':\n```diff\n{}\n```",
-                occurrences, path_str, preview
+                "Berhasil mengganti {} kemunculan pada '{}' ({} baris, {} kata):\n```diff\n{}\n```",
+                occurrences, path_str, total_lines, total_words, preview
             ))
         }
     }

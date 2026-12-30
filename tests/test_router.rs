@@ -991,3 +991,44 @@ async fn test_router_retries_transient_429_before_failover_and_respects_auto_fai
     reg.record_success("inferway2", "qwen4-35b", None);
     assert!(!reg.is_in_cooldown("inferway2", "qwen4-35b"));
 }
+
+#[test]
+fn test_reasoning_effort_provider_payload_mapping() {
+    use lontar::provider::{
+        apply_anthropic_reasoning_effort, apply_anthropic_temperature,
+        apply_gemini_reasoning_effort, apply_openai_reasoning_effort,
+        apply_openai_temperature,
+    };
+
+    // OpenAI gpt-5 receives "xhigh"; older o3 caps at "high"; Groq gpt-oss receives "high"
+    let mut gpt5 = serde_json::json!({});
+    apply_openai_reasoning_effort(&mut gpt5, "openai", "gpt-5-mini", Some("xhigh"));
+    assert_eq!(gpt5["reasoning_effort"], "xhigh");
+    apply_openai_temperature(&mut gpt5, "openai", "gpt-5-mini", Some(0.2));
+    assert!(gpt5.get("temperature").is_none());
+
+    let mut o3 = serde_json::json!({});
+    apply_openai_reasoning_effort(&mut o3, "openai", "o3-mini", Some("xhigh"));
+    assert_eq!(o3["reasoning_effort"], "high");
+
+    let mut groq_oss = serde_json::json!({});
+    apply_openai_reasoning_effort(&mut groq_oss, "groq", "openai/gpt-oss-120b", Some("xhigh"));
+    assert_eq!(groq_oss["reasoning_effort"], "high");
+
+    let mut llama = serde_json::json!({});
+    apply_openai_reasoning_effort(&mut llama, "groq", "llama-3.3-70b-versatile", Some("high"));
+    assert!(llama.get("reasoning_effort").is_none());
+
+    // Gemini 2.5+/3.x maps xhigh -> 16384 thinkingBudget
+    let mut gem = serde_json::json!({});
+    apply_gemini_reasoning_effort(&mut gem, "gemini-2.5-pro", Some("xhigh"));
+    assert_eq!(gem["generationConfig"]["thinkingConfig"]["thinkingBudget"], 16384);
+
+    // Anthropic Claude 4 haiku/sonnet maps xhigh -> 16384 budget and lifts max_tokens to 24576
+    let mut claude = serde_json::json!({ "max_tokens": 8192 });
+    apply_anthropic_reasoning_effort(&mut claude, "claude-haiku-4-5", Some("xhigh"));
+    assert_eq!(claude["thinking"]["budget_tokens"], 16384);
+    assert_eq!(claude["max_tokens"], 24576);
+    apply_anthropic_temperature(&mut claude, Some(0.3));
+    assert!(claude.get("temperature").is_none());
+}

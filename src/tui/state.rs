@@ -156,6 +156,8 @@ pub struct TuiApp {
     pub skills_list: Vec<skills::AgentSkill>,
     pub show_language_modal: bool,
     pub selected_language_index: usize,
+    pub show_settings_modal: bool,
+    pub selected_settings_index: usize,
 
     // Live `@` file picker index
     pub at_selected_index: usize,
@@ -436,6 +438,8 @@ impl TuiApp {
             skills_list: skills::load_all_skills(),
             show_language_modal: false,
             selected_language_index: config.effective_language().index(),
+            show_settings_modal: false,
+            selected_settings_index: 0,
             at_selected_index: 0,
             show_connect_modal: false,
             connect_provider_id: String::new(),
@@ -1431,6 +1435,7 @@ impl TuiApp {
         self.show_skills_modal = false;
         self.show_media_modal = false;
         self.show_language_modal = false;
+        self.show_settings_modal = false;
         self.pending_session_delete = None;
         self.pending_model_delete = None;
     }
@@ -1799,6 +1804,142 @@ impl TuiApp {
         self.close_all_modals();
         self.show_language_modal = true;
         self.selected_language_index = self.ui_lang().index();
+    }
+
+    pub const SETTINGS_ROW_COUNT: usize = 9;
+
+    pub fn open_settings_modal(&mut self) {
+        self.close_all_modals();
+        self.show_settings_modal = true;
+    }
+
+    /// Cycle the highlighted row in `/settings`. Returns `true` when it opens the Language modal.
+    pub fn cycle_settings_row(&mut self, dir: i32) -> bool {
+        let step = if dir < 0 { -1isize } else { 1isize };
+        let sync_sys_prompt = |app: &mut Self| {
+            if let Some(first) = app.session.messages.first_mut() {
+                if first.role == "system" {
+                    let sys = app
+                        .agent
+                        .config
+                        .system_prompt
+                        .clone()
+                        .unwrap_or_else(|| Agent::system_prompt_for_config(&app.agent.config));
+                    first.content = Some(sys);
+                }
+            }
+        };
+
+        match self.selected_settings_index {
+            0 => {
+                // Reasoning effort
+                let opts = ["off", "low", "medium", "high", "xhigh"];
+                let cur = self.agent.config.normalized_reasoning_effort().unwrap_or("off");
+                let idx = opts.iter().position(|o| *o == cur).unwrap_or(3) as isize;
+                let next = opts[(idx + step).rem_euclid(opts.len() as isize) as usize];
+                let _ = self.agent.config.set_value("reasoning_effort", next);
+                crate::provider::set_active_reasoning_effort(
+                    self.agent.config.normalized_reasoning_effort(),
+                );
+            }
+            1 => {
+                // Temperature
+                let opts: [Option<f32>; 11] = [
+                    None,
+                    Some(0.0),
+                    Some(0.1),
+                    Some(0.2),
+                    Some(0.3),
+                    Some(0.5),
+                    Some(0.7),
+                    Some(1.0),
+                    Some(1.2),
+                    Some(1.5),
+                    Some(2.0),
+                ];
+                let cur = self.agent.config.temperature;
+                let idx = match cur {
+                    None => 0,
+                    Some(v) => opts
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .min_by(|a, b| {
+                            (a.1.unwrap() - v)
+                                .abs()
+                                .partial_cmp(&(b.1.unwrap() - v).abs())
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .map(|(i, _)| i)
+                        .unwrap_or(0),
+                } as isize;
+                let next = opts[(idx + step).rem_euclid(opts.len() as isize) as usize];
+                let val_str = match next {
+                    None => "default".to_string(),
+                    Some(t) => format!("{:.1}", t),
+                };
+                let _ = self.agent.config.set_value("temperature", &val_str);
+            }
+            2 => {
+                let next = !self.agent.config.orchestrator_enabled;
+                let _ = self
+                    .agent
+                    .config
+                    .set_value("orchestrator_enabled", if next { "true" } else { "false" });
+                sync_sys_prompt(self);
+            }
+            3 => {
+                let next = !self.agent.config.auto_failover;
+                let _ = self
+                    .agent
+                    .config
+                    .set_value("auto_failover", if next { "true" } else { "false" });
+            }
+            4 => {
+                let next = !self.agent.config.notify_on_complete;
+                let _ = self
+                    .agent
+                    .config
+                    .set_value("notify_on_complete", if next { "true" } else { "false" });
+            }
+            5 => {
+                let opts = [25usize, 50, 100, 150];
+                let cur = self.agent.config.max_iterations;
+                let idx = opts
+                    .iter()
+                    .position(|&v| v >= cur)
+                    .unwrap_or(opts.len() - 1) as isize;
+                let next = opts[(idx + step).rem_euclid(opts.len() as isize) as usize];
+                let _ = self
+                    .agent
+                    .config
+                    .set_value("max_iterations", &next.to_string());
+            }
+            6 => {
+                let opts: [Option<usize>; 4] = [None, Some(32768), Some(65536), Some(131072)];
+                let cur = self.agent.config.context_window;
+                let idx = opts.iter().position(|&v| v == cur).unwrap_or(0) as isize;
+                let next = opts[(idx + step).rem_euclid(opts.len() as isize) as usize];
+                let val_str = match next {
+                    None => "auto".to_string(),
+                    Some(n) => n.to_string(),
+                };
+                let _ = self.agent.config.set_value("context_window", &val_str);
+            }
+            7 => {
+                let opts = crate::config::PermissionMode::all();
+                let cur = self.agent.config.permission_mode;
+                let idx = opts.iter().position(|&m| m == cur).unwrap_or(1) as isize;
+                let next = opts[(idx + step).rem_euclid(opts.len() as isize) as usize];
+                let _ = self.agent.config.set_value("permission_mode", next.as_str());
+            }
+            8 => {
+                self.open_language_modal();
+                return true;
+            }
+            _ => {}
+        }
+        false
     }
 
     pub fn apply_language_selection(&mut self, lang: UiLang, persist: bool) {
