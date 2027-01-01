@@ -158,3 +158,48 @@ fn test_clickable_links_atomic_wrapping_and_copy_helpers() {
 
     assert_eq!(base64_encode(b"Lontar"), "TG9udGFy");
 }
+
+#[test]
+fn test_render_table_exact_alignment_with_long_tokens_bold_wrap_emoji_and_pipes() {
+    let md = r#"| Modul | Berkas Sumber | Status & Catatan |
+|---|---|---|
+| **Router Multi-LLM Panjang** | `src/provider/openai.rs` | ✅ Mendukung `a | b` dan `PBKDF2-HMAC-SHA256-AES256GCM` |
+| **TUI Render** | `src/tui/render/active.rs` | Menangani \| pipe escaped dan **teks tebal sangat panjang sekali** |
+"#;
+
+    let max_width = 68usize;
+    let lines = render_assistant_markdown(md, Color::Cyan, max_width);
+    let table_lines: Vec<_> = lines
+        .iter()
+        .filter(|l| {
+            let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
+            s.contains('┌') || s.contains('├') || s.contains('└') || s.contains('│')
+        })
+        .collect();
+    assert!(table_lines.len() >= 5, "Expected box-drawing table lines");
+
+    let expected_w = table_lines[0].width();
+    assert!(
+        expected_w <= max_width,
+        "Table width {} exceeded max_width {}",
+        expected_w,
+        max_width
+    );
+    for (idx, line) in table_lines.iter().enumerate() {
+        let rendered: String = line.spans.iter().map(|sp| sp.content.as_ref()).collect();
+        assert_eq!(
+            line.width(),
+            expected_w,
+            "Row {} misaligned (got width {}, expected {}): {:?}",
+            idx,
+            line.width(),
+            expected_w,
+            rendered
+        );
+        assert!(
+            !rendered.contains("**"),
+            "Wrapped bold cell leaked raw ** markers: {:?}",
+            rendered
+        );
+    }
+}

@@ -301,9 +301,20 @@ impl GeminiStreamAcc {
                             self.progress_events += 1;
                         }
                         if is_thought {
-                            self.thought.push_str(t);
-                            if let Some(cb) = on_delta {
-                                cb(StreamDelta::Reasoning(t.to_string()));
+                            let inc = super::extract_non_cumulative_delta(&self.thought, t);
+                            if !inc.is_empty() {
+                                let prev_bucket = self.thought.len() / 128;
+                                self.thought.push_str(inc);
+                                if let Some(cb) = on_delta {
+                                    cb(StreamDelta::Reasoning(inc.to_string()));
+                                }
+                                if self.thought.len() / 128 > prev_bucket
+                                    && super::detect_reasoning_repetition_loop(&self.thought)
+                                {
+                                    anyhow::bail!(
+                                        "Penalaran model terdeteksi berulang (repetition loop); stream dihentikan otomatis agar tidak macet."
+                                    );
+                                }
                             }
                         } else {
                             self.text.push_str(t);

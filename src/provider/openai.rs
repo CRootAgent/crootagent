@@ -216,11 +216,20 @@ impl OpenAiStreamAcc {
                     .or_else(|| delta.get("reasoning"))
                     .and_then(|v| v.as_str())
                 {
-                    if !r.is_empty() {
+                    let inc = super::extract_non_cumulative_delta(&self.explicit_reasoning, r);
+                    if !inc.is_empty() {
+                        let prev_bucket = self.explicit_reasoning.len() / 128;
                         self.progress_events += 1;
-                        self.explicit_reasoning.push_str(r);
+                        self.explicit_reasoning.push_str(inc);
                         if let Some(cb) = on_delta {
-                            cb(StreamDelta::Reasoning(r.to_string()));
+                            cb(StreamDelta::Reasoning(inc.to_string()));
+                        }
+                        if self.explicit_reasoning.len() / 128 > prev_bucket
+                            && super::detect_reasoning_repetition_loop(&self.explicit_reasoning)
+                        {
+                            anyhow::bail!(
+                                "Penalaran model terdeteksi berulang (repetition loop); stream dihentikan otomatis agar tidak macet."
+                            );
                         }
                     }
                 }
@@ -228,7 +237,15 @@ impl OpenAiStreamAcc {
                     if !c.is_empty() {
                         self.progress_events += 1;
                     }
+                    let prev_think_bucket = self.think_filter.reasoning.len() / 128;
                     self.think_filter.push_chunk(c, on_delta);
+                    if self.think_filter.reasoning.len() / 128 > prev_think_bucket
+                        && super::detect_reasoning_repetition_loop(&self.think_filter.reasoning)
+                    {
+                        anyhow::bail!(
+                            "Penalaran model terdeteksi berulang (repetition loop); stream dihentikan otomatis agar tidak macet."
+                        );
+                    }
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in calls {

@@ -6,8 +6,10 @@
 - **Modal `/settings` Interaktif & `reasoning_effort: xhigh` (16k):** Menambahkan modal `/settings` di TUI (9 baris: Reasoning Effort `off`–`xhigh`, Temperature, Orchestrator Mode, Auto-Failover, Notifikasi Audio/OS, Max Iterations, Context Window, Permission Mode, Bahasa) yang tetap dapat dibuka saat generasi berlangsung, serta pemetaan `xhigh` (16.384 token) untuk Gemini 2.5/3.x, Claude 3.7+/4.x, OpenAI `gpt-5`/`codex`, OpenRouter, dan Groq.
 - **Ketangguhan Naskah Panjang & Aturan Ketat:** Menambahkan `write_file(append: true)` dengan auto-newline, hitungan baris/kata kumulatif, dan pratinjau diff HITL; proteksi file aturan (`LONTAR.md`, `AGENTS.md`, `CLAUDE.md`, `RULES.md`, `.cursorrules`, dll.) dari pruning konteks hingga 16.000 karakter + pemuatan instruksi proyek hingga 24.000 karakter (head+tail); batas riwayat `read_file` 48.000 karakter; serta deteksi biner NUL-byte & decoding lossy non-UTF-8.
 - **Inisiatif Proaktif & Kepemilikan Tugas:** Memperkuat system prompt (Aturan #8) dan Mode Orchestrator agar agen proaktif memeriksa berkas terkait, mengkritisi celah/bug secara jujur, dan menyarankan langkah lanjut konkret.
+- **Pemutus Loop Penalaran Live & Deduplikasi Kumulatif:** Menambahkan `detect_reasoning_repetition_loop` dan `extract_non_cumulative_delta` pada stream OpenAI-compatible & Gemini, reset stream antar retry/failover di `LlmRouter`, serta pembatasan 6 baris tampilan hasil wrap di panel `Penalaran (live)`.
+- **Perataan Tabel Markdown TUI Presisi:** Merombak `render_table` dengan `wrap_styled_spans` berbasis `Span::width()` (Unicode/emoji eksak), hard-break token panjang, alokasi kolom iteratif, dan parser sel aman `\|` / `` `a | b` ``.
 - **Perbaikan Installer Windows (`install.ps1`) & Sinkronisasi `install.sh`:** Memulihkan `$ProgressPreference` di blok `finally`, pesan galat kunci file lebih jelas pada `Copy-Item`, dan menyinkronkan `install.sh` lintas repo.
-- **Pengujian & Cakupan Kode:** Seluruh `125/125` tes Rust lulus dengan cakupan langsung `cargo llvm-cov` mencapai `65,51%` domain inti (`db.rs` `95,77%`, `tools/mod.rs` `95,08%`) dan `44,75%` total crate.
+- **Pengujian & Cakupan Kode:** Seluruh `127/127` tes Rust lulus dengan cakupan langsung `cargo llvm-cov` mencapai `65,51%` domain inti (`db.rs` `95,77%`, `tools/mod.rs` `95,08%`) dan `44,75%` total crate.
 
 ## v5.0
 

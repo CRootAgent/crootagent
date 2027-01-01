@@ -531,23 +531,26 @@ pub(crate) fn render_chat_stream(f: &mut Frame, app: &mut TuiApp, area: Rect) {
                     action: None,
                 }]);
                 let max_w = width.saturating_sub(10).max(16);
-                let lines_vec: Vec<&str> = app.streaming_reasoning.trim().lines().collect();
-                let start = lines_vec.len().saturating_sub(6);
-                for r_line in &lines_vec[start..] {
-                    for w in wrap_words(r_line, max_w) {
-                        raw_stream.push(vec![
-                            RichSpan {
-                                text: "      │ ".to_string(),
-                                style: Style::default().fg(BORDER_SUBTLE),
-                                action: None,
-                            },
-                            RichSpan {
-                                text: w,
-                                style: Style::default().fg(TEXT_DIM),
-                                action: None,
-                            },
-                        ]);
-                    }
+                let mut wrapped_lines: Vec<String> = Vec::new();
+                let raw_lines: Vec<&str> = app.streaming_reasoning.trim().lines().collect();
+                let raw_start = raw_lines.len().saturating_sub(12);
+                for r_line in &raw_lines[raw_start..] {
+                    wrapped_lines.extend(wrap_words(r_line, max_w));
+                }
+                let start = wrapped_lines.len().saturating_sub(6);
+                for w in &wrapped_lines[start..] {
+                    raw_stream.push(vec![
+                        RichSpan {
+                            text: "      │ ".to_string(),
+                            style: Style::default().fg(BORDER_SUBTLE),
+                            action: None,
+                        },
+                        RichSpan {
+                            text: w.clone(),
+                            style: Style::default().fg(TEXT_DIM),
+                            action: None,
+                        },
+                    ]);
                 }
             }
             if !app.streaming_text.trim().is_empty() {

@@ -418,6 +418,77 @@ impl ThinkStreamFilter {
     }
 }
 
+/// Deduplicate gateways that emit cumulative reasoning strings instead of incremental deltas.
+pub fn extract_non_cumulative_delta<'a>(accumulated: &str, incoming: &'a str) -> &'a str {
+    if accumulated.is_empty() || incoming.is_empty() {
+        return incoming;
+    }
+    if incoming == accumulated {
+        return "";
+    }
+    if incoming.len() > accumulated.len() && incoming.starts_with(accumulated) {
+        return &incoming[accumulated.len()..];
+    }
+    incoming
+}
+
+/// Detect degenerative reasoning repetition loops during SSE streaming (common in thinking models
+/// like Qwen/DeepSeek-R1 at high budgets) so Lontar aborts early instead of hanging until timeout.
+pub fn detect_reasoning_repetition_loop(text: &str) -> bool {
+    if text.len() < 480 {
+        return false;
+    }
+    let tail_chars: Vec<char> = text
+        .chars()
+        .rev()
+        .take(1_600)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let tail: String = tail_chars.into_iter().collect();
+
+    // Check 1: same non-trivial line repeated >= 4 times in the last 12 non-empty lines
+    let recent_lines: Vec<String> = tail
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| l.chars().count() >= 24)
+        .collect();
+    if recent_lines.len() >= 4 {
+        let window = &recent_lines[recent_lines.len().saturating_sub(12)..];
+        if let Some(last) = window.last() {
+            let hits = window.iter().filter(|l| *l == last).count();
+            if hits >= 4 {
+                return true;
+            }
+        }
+    }
+
+    // Check 2: exact 3x consecutive trailing phrase repeat (normalized whitespace, 32..=240 chars)
+    let norm: Vec<char> = tail
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .collect();
+    let n = norm.len();
+    if n < 120 {
+        return false;
+    }
+    let max_period = (n / 3).min(240);
+    for period in 32..=max_period {
+        let a = &norm[n - period..n];
+        let b = &norm[n - 2 * period..n - period];
+        if a == b {
+            let c = &norm[n - 3 * period..n - 2 * period];
+            if b == c {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Separate `<think>...</think>` blocks returned inside `content` into structured `reasoning`.
 pub fn split_think_blocks(raw: &str) -> (Option<String>, String) {
     let mut current = raw;

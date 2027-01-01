@@ -801,8 +801,11 @@ impl LlmRouter {
         on_delta: Option<&StreamDeltaCallback>,
         emitted: &Arc<AtomicBool>,
     ) -> Result<ProviderResponse> {
-        emitted.store(false, Ordering::SeqCst);
+        let had_prior_output = emitted.swap(false, Ordering::SeqCst);
         if let Some(cb) = on_delta {
+            if had_prior_output {
+                cb(crate::provider::StreamDelta::Reset);
+            }
             let cb_owned = cb.clone();
             let flag = emitted.clone();
             let wrapped: StreamDeltaCallback = Arc::new(move |delta| {

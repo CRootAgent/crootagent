@@ -391,6 +391,143 @@ fn parse_numbered_list(line: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn split_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let core = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let core = if core.ends_with('|') && !core.ends_with("\\|") {
+        &core[..core.len() - 1]
+    } else {
+        core
+    };
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut in_code = false;
+    let mut chars = core.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            chars.next();
+            cur.push('|');
+            continue;
+        }
+        if ch == '`' {
+            in_code = !in_code;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '|' && !in_code {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+            continue;
+        }
+        cur.push(ch);
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
+fn char_display_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    let s: &str = ch.encode_utf8(&mut buf);
+    Span::raw(s).width()
+}
+
+/// Wrap already-parsed styled spans to exact terminal cell width (handles bold/code across wraps,
+/// wide Unicode/emoji, and hard-breaks unbreakable long paths/URLs so table borders never misalign).
+fn wrap_styled_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<(Vec<Span<'static>>, usize)> {
+    let limit = max_width.max(1);
+    let mut out: Vec<(Vec<Span<'static>>, usize)> = Vec::new();
+    let mut cur_line: Vec<Span<'static>> = Vec::new();
+    let mut cur_w: usize = 0;
+
+    let push_styled = |line: &mut Vec<Span<'static>>, text: String, style: Style| {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(last) = line.last_mut() {
+            if last.style == style {
+                last.content.to_mut().push_str(&text);
+                return;
+            }
+        }
+        line.push(Span::styled(text, style));
+    };
+
+    let mut pending_space: Option<Style> = None;
+
+    for span in spans {
+        let style = span.style;
+        let text = span.content.into_owned();
+        let mut chars = text.chars().peekable();
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() {
+                while chars.peek().map(|ch| ch.is_whitespace()).unwrap_or(false) {
+                    chars.next();
+                }
+                if cur_w > 0 {
+                    pending_space = Some(style);
+                }
+                continue;
+            }
+            let mut word = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() {
+                    break;
+                }
+                word.push(ch);
+                chars.next();
+            }
+            let word_w = Span::raw(word.as_str()).width();
+            let space_w = if pending_space.is_some() && cur_w > 0 { 1 } else { 0 };
+
+            if cur_w + space_w + word_w <= limit {
+                if let Some(sp_style) = pending_space.take() {
+                    if cur_w > 0 {
+                        push_styled(&mut cur_line, " ".to_string(), sp_style);
+                        cur_w += 1;
+                    }
+                }
+                push_styled(&mut cur_line, word, style);
+                cur_w += word_w;
+            } else if word_w <= limit {
+                pending_space = None;
+                if !cur_line.is_empty() {
+                    out.push((std::mem::take(&mut cur_line), cur_w));
+                }
+                push_styled(&mut cur_line, word, style);
+                cur_w = word_w;
+            } else {
+                // Hard-break unbreakable token wider than column
+                pending_space = None;
+                if !cur_line.is_empty() {
+                    out.push((std::mem::take(&mut cur_line), cur_w));
+                    cur_w = 0;
+                }
+                let mut piece = String::new();
+                let mut piece_w = 0usize;
+                for ch in word.chars() {
+                    let cw = char_display_width(ch);
+                    if piece_w > 0 && piece_w + cw > limit {
+                        push_styled(&mut cur_line, std::mem::take(&mut piece), style);
+                        out.push((std::mem::take(&mut cur_line), piece_w));
+                        piece_w = 0;
+                    }
+                    piece.push(ch);
+                    piece_w += cw;
+                }
+                if !piece.is_empty() {
+                    push_styled(&mut cur_line, piece, style);
+                    cur_w = piece_w;
+                }
+            }
+        }
+    }
+
+    if !cur_line.is_empty() || out.is_empty() {
+        out.push((cur_line, cur_w));
+    }
+    out
+}
+
 fn render_table(table_lines: &[&str], mode_color: Color, max_width: usize) -> Vec<Line<'static>> {
     let mut lines_out = Vec::new();
     let mut parsed_rows: Vec<Vec<String>> = Vec::new();
@@ -400,12 +537,7 @@ fn render_table(table_lines: &[&str], mode_color: Color, max_width: usize) -> Ve
         if is_table_separator(trimmed) {
             continue;
         }
-        let core = trimmed
-            .strip_prefix('|')
-            .unwrap_or(trimmed)
-            .strip_suffix('|')
-            .unwrap_or_else(|| trimmed.strip_prefix('|').unwrap_or(trimmed));
-        let cells: Vec<String> = core.split('|').map(|c| c.trim().to_string()).collect();
+        let cells = split_table_cells(trimmed);
         if !cells.is_empty() && cells.iter().any(|c| !c.is_empty()) {
             parsed_rows.push(cells);
         }
@@ -415,15 +547,23 @@ fn render_table(table_lines: &[&str], mode_color: Color, max_width: usize) -> Ve
         return lines_out;
     }
 
-    let num_cols = parsed_rows[0].len();
+    let num_cols = parsed_rows.iter().map(|r| r.len()).max().unwrap_or(0);
     if num_cols == 0 {
         return lines_out;
     }
+    for row in &mut parsed_rows {
+        while row.len() < num_cols {
+            row.push(String::new());
+        }
+    }
 
-    let avail_width = max_width.saturating_sub(6);
+    // 3-space left indent + borders (`num_cols * 3 + 1`) must fit strictly inside `max_width`
+    let avail_width = max_width.saturating_sub(3);
+    let border_overhead = num_cols * 3 + 1;
+    let min_col = 6usize;
 
-    // If available width is too narrow or columns > 4, render as clean indented cards
-    if avail_width < 50 || num_cols > 4 {
+    // If available width is too narrow or columns > 5, render as clean indented cards
+    if avail_width < border_overhead + num_cols * min_col || num_cols > 5 {
         let headers = &parsed_rows[0];
         for row in parsed_rows.iter().skip(1) {
             let title = row.get(0).map(|s| s.as_str()).unwrap_or("Item");
@@ -440,15 +580,18 @@ fn render_table(table_lines: &[&str], mode_color: Color, max_width: usize) -> Ve
                 if let Some(val) = row.get(c) {
                     let header_name = headers.get(c).map(|s| s.as_str()).unwrap_or("");
                     let prefix = format!("     {}: ", header_name);
-                    let wrapped = wrap_words(val, avail_width.saturating_sub(prefix.len() + 2));
-                    for (w_idx, w) in wrapped.iter().enumerate() {
+                    let wrapped = wrap_styled_spans(
+                        parse_inline_spans(val, Style::default().fg(TEXT_MUTED), mode_color),
+                        avail_width.saturating_sub(prefix.chars().count() + 2).max(12),
+                    );
+                    for (w_idx, (w_spans, _)) in wrapped.into_iter().enumerate() {
                         let mut spans = Vec::new();
                         if w_idx == 0 {
                             spans.push(Span::styled(prefix.clone(), Style::default().fg(TEXT_DARK)));
                         } else {
-                            spans.push(Span::raw(" ".repeat(prefix.len())));
+                            spans.push(Span::raw(" ".repeat(prefix.chars().count())));
                         }
-                        spans.extend(parse_inline_spans(w, Style::default().fg(TEXT_MUTED), mode_color));
+                        spans.extend(w_spans);
                         lines_out.push(Line::from(spans));
                     }
                 }
@@ -458,39 +601,58 @@ fn render_table(table_lines: &[&str], mode_color: Color, max_width: usize) -> Ve
         return lines_out;
     }
 
-    // Normal width: Render Unicode Box-Drawing Table
-    let border_overhead = num_cols * 3 + 1;
-    let usable_text_width = avail_width.saturating_sub(border_overhead).max(num_cols * 8);
+    // Normal width: Render Unicode Box-Drawing Table with exact cell-width alignment
+    let usable_text_width = avail_width.saturating_sub(border_overhead);
 
-    // Calculate desired widths for each column
-    let mut desired_widths = vec![0; num_cols];
+    // Measure exact rendered display width per column (including Unicode/emoji width)
+    let mut desired_widths = vec![3usize; num_cols];
     for row in &parsed_rows {
         for (c, cell) in row.iter().enumerate() {
             if c < num_cols {
-                desired_widths[c] = desired_widths[c].max(visible_len(cell));
+                let w: usize = parse_inline_spans(cell, Style::default(), mode_color)
+                    .iter()
+                    .map(Span::width)
+                    .sum();
+                desired_widths[c] = desired_widths[c].max(w);
             }
         }
     }
 
     let total_desired: usize = desired_widths.iter().sum();
-    let mut col_widths = vec![8; num_cols];
+    let mut col_widths = vec![min_col; num_cols];
 
     if total_desired <= usable_text_width {
         col_widths = desired_widths;
     } else {
-        // Distribute usable_text_width proportionally
-        let mut allocated = 0;
         for c in 0..num_cols {
             let proportion = (desired_widths[c] as f32 / total_desired.max(1) as f32) * usable_text_width as f32;
-            let w = (proportion.round() as usize).max(8);
-            col_widths[c] = w;
-            allocated += w;
+            col_widths[c] = (proportion.floor() as usize).max(min_col).min(desired_widths[c]);
         }
-        if allocated < usable_text_width {
-            col_widths[num_cols - 1] += usable_text_width - allocated;
-        } else if allocated > usable_text_width {
-            let diff = allocated - usable_text_width;
-            col_widths[num_cols - 1] = col_widths[num_cols - 1].saturating_sub(diff).max(8);
+        // Shrink widest column iteratively if min_col clamping pushed total over budget
+        while col_widths.iter().sum::<usize>() > usable_text_width {
+            if let Some((idx, _)) = col_widths
+                .iter()
+                .enumerate()
+                .filter(|&(_, &w)| w > min_col)
+                .max_by_key(|&(_, &w)| w)
+            {
+                col_widths[idx] -= 1;
+            } else {
+                break;
+            }
+        }
+        // Distribute any leftover width to columns that still need more room
+        while col_widths.iter().sum::<usize>() < usable_text_width {
+            if let Some((idx, _)) = col_widths
+                .iter()
+                .enumerate()
+                .filter(|&(c, &w)| w < desired_widths[c])
+                .max_by_key(|&(c, &w)| desired_widths[c] - w)
+            {
+                col_widths[idx] += 1;
+            } else {
+                break;
+            }
         }
     }
 
@@ -506,12 +668,14 @@ fn render_table(table_lines: &[&str], mode_color: Color, max_width: usize) -> Ve
     }
     lines_out.push(Line::from(Span::styled(top, Style::default().fg(BORDER_SUBTLE))));
 
-    // Header row
+    // Header row (styled spans wrapped AFTER inline parsing)
+    let header_style = Style::default().fg(TEXT_PRIMARY).add_modifier(Modifier::BOLD);
     let header_row = &parsed_rows[0];
-    let mut header_sublines: Vec<Vec<String>> = Vec::new();
+    let mut header_sublines: Vec<Vec<(Vec<Span<'static>>, usize)>> = Vec::new();
     for c in 0..num_cols {
         let text = header_row.get(c).map(|s| s.as_str()).unwrap_or("");
-        header_sublines.push(wrap_words(text, col_widths[c]));
+        let parsed = parse_inline_spans(text, header_style, mode_color);
+        header_sublines.push(wrap_styled_spans(parsed, col_widths[c]));
     }
     let header_height = header_sublines.iter().map(|v| v.len()).max().unwrap_or(1);
     for h in 0..header_height {
@@ -520,11 +684,16 @@ fn render_table(table_lines: &[&str], mode_color: Color, max_width: usize) -> Ve
             Span::styled("│", Style::default().fg(BORDER_SUBTLE)),
         ];
         for c in 0..num_cols {
-            let cell_text = header_sublines[c].get(h).map(|s| s.as_str()).unwrap_or("");
-            let pad = col_widths[c].saturating_sub(visible_len(cell_text));
             spans.push(Span::raw(" "));
-            spans.extend(parse_inline_spans(cell_text, Style::default().fg(TEXT_PRIMARY).add_modifier(Modifier::BOLD), mode_color));
-            spans.push(Span::raw(" ".repeat(pad)));
+            if let Some((cell_spans, cell_w)) = header_sublines[c].get(h) {
+                spans.extend(cell_spans.clone());
+                let pad = col_widths[c].saturating_sub(*cell_w);
+                if pad > 0 {
+                    spans.push(Span::raw(" ".repeat(pad)));
+                }
+            } else {
+                spans.push(Span::raw(" ".repeat(col_widths[c])));
+            }
             spans.push(Span::raw(" "));
             spans.push(Span::styled("│", Style::default().fg(BORDER_SUBTLE)));
         }
@@ -545,10 +714,16 @@ fn render_table(table_lines: &[&str], mode_color: Color, max_width: usize) -> Ve
 
     // Data rows
     for row in parsed_rows.iter().skip(1) {
-        let mut row_sublines: Vec<Vec<String>> = Vec::new();
+        let mut row_sublines: Vec<Vec<(Vec<Span<'static>>, usize)>> = Vec::new();
         for c in 0..num_cols {
             let text = row.get(c).map(|s| s.as_str()).unwrap_or("");
-            row_sublines.push(wrap_words(text, col_widths[c]));
+            let base_cell_style = if c == 0 {
+                Style::default().fg(TEXT_PRIMARY).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT_MUTED)
+            };
+            let parsed = parse_inline_spans(text, base_cell_style, mode_color);
+            row_sublines.push(wrap_styled_spans(parsed, col_widths[c]));
         }
         let row_height = row_sublines.iter().map(|v| v.len()).max().unwrap_or(1);
         for h in 0..row_height {
@@ -557,16 +732,16 @@ fn render_table(table_lines: &[&str], mode_color: Color, max_width: usize) -> Ve
                 Span::styled("│", Style::default().fg(BORDER_SUBTLE)),
             ];
             for c in 0..num_cols {
-                let cell_text = row_sublines[c].get(h).map(|s| s.as_str()).unwrap_or("");
-                let pad = col_widths[c].saturating_sub(visible_len(cell_text));
                 spans.push(Span::raw(" "));
-                let base_cell_style = if c == 0 {
-                    Style::default().fg(TEXT_PRIMARY).add_modifier(Modifier::BOLD)
+                if let Some((cell_spans, cell_w)) = row_sublines[c].get(h) {
+                    spans.extend(cell_spans.clone());
+                    let pad = col_widths[c].saturating_sub(*cell_w);
+                    if pad > 0 {
+                        spans.push(Span::raw(" ".repeat(pad)));
+                    }
                 } else {
-                    Style::default().fg(TEXT_MUTED)
-                };
-                spans.extend(parse_inline_spans(cell_text, base_cell_style, mode_color));
-                spans.push(Span::raw(" ".repeat(pad)));
+                    spans.push(Span::raw(" ".repeat(col_widths[c])));
+                }
                 spans.push(Span::raw(" "));
                 spans.push(Span::styled("│", Style::default().fg(BORDER_SUBTLE)));
             }

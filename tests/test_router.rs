@@ -1032,3 +1032,44 @@ fn test_reasoning_effort_provider_payload_mapping() {
     apply_anthropic_temperature(&mut claude, Some(0.3));
     assert!(claude.get("temperature").is_none());
 }
+
+#[test]
+fn test_reasoning_repetition_loop_and_cumulative_dedup() {
+    use lontar::provider::openai::OpenAiStreamAcc;
+    use lontar::provider::{detect_reasoning_repetition_loop, extract_non_cumulative_delta};
+
+    // Cumulative reasoning gateways must yield only the newly appended suffix
+    assert_eq!(extract_non_cumulative_delta("Langkah 1.", "Langkah 1. Langkah 2."), " Langkah 2.");
+    assert_eq!(extract_non_cumulative_delta("Langkah 1.", "Langkah 1."), "");
+    assert_eq!(extract_non_cumulative_delta("Langkah 1.", "Langkah 2."), "Langkah 2.");
+
+    // Normal reasoning must NOT trigger false positives
+    let normal = (1..=20)
+        .map(|i| format!("Langkah analisis ke-{} memeriksa modul router dan berkas konfigurasi unik.", i))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!detect_reasoning_repetition_loop(&normal));
+
+    // Degenerative 3x consecutive phrase loop MUST be caught
+    let phrase_loop = format!(
+        "{}{}",
+        "Saya sedang memeriksa struktur proyek untuk memastikan tidak ada kesalahan sintaks. ".repeat(5),
+        "Tunggu, saya perlu memeriksa ulang baris 42 di file src/router.rs lagi sebelum menulis. ".repeat(4)
+    );
+    assert!(detect_reasoning_repetition_loop(&phrase_loop));
+
+    // Repeated identical line loop (>= 4x in recent window) MUST be caught
+    let line_loop = format!(
+        "{}\n{}",
+        "Awal penalaran menganalisis berkas konfigurasi proyek dengan cermat.\n".repeat(4),
+        "Saya harus mengecek ulang isi berkas bab4.tex agar tidak salah kutip.\n".repeat(5)
+    );
+    assert!(detect_reasoning_repetition_loop(&line_loop));
+
+    // OpenAiStreamAcc deduplicates cumulative reasoning_content and aborts on repetition loop
+    let mut acc = OpenAiStreamAcc::new("custom", "qwen-thinking".to_string());
+    acc.apply_sse_data(r#"{"choices":[{"delta":{"reasoning_content":"Cek awal."}}]}"#, None).unwrap();
+    acc.apply_sse_data(r#"{"choices":[{"delta":{"reasoning_content":"Cek awal. Lanjut cek."}}]}"#, None).unwrap();
+    let resp = acc.into_response(None);
+    assert_eq!(resp.reasoning.as_deref(), Some("Cek awal. Lanjut cek."));
+}
