@@ -1,5 +1,12 @@
 # Changelog Lontar CLI
 
+## v5.1.1
+
+### Perbaikan
+- **Auto-Compact Instan Tanpa Loop Penalaran (`compact_session_fast`):** Ringkasan konteks otomatis di tengah tugas panjang dan pemulihan overflow 32k kini memakai ringkasan deterministik lokal (`<1 ms`, 0 panggilan LLM) sehingga tidak lagi memicu loop penalaran model *thinking* saat meringkas.
+- **Cooldown Auto-Compact & Reset TUI:** Menambahkan jeda minimal 4 iterasi antar auto-compact otomatis dan mengirim `StreamDelta::Reset` sebelum banner ringkasan muncul.
+- **Detektor Loop Penalaran Diperketat:** Menambahkan deteksi spiral *near-duplicate* (8-kata intra-baris berulang $\ge 6\times$ pada 1.600 karakter terakhir) serta batas keras runaway `18.000` karakter per giliran pada stream penalaran.
+
 ## v5.1
 
 ### Fitur Baru & Peningkatan
