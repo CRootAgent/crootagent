@@ -271,6 +271,68 @@ impl Agent {
         )
     }
 
+    /// Fast, zero-LLM deterministic compaction used during long multi-step agent loops and
+    /// emergency context-overflow recovery so compaction completes in <1ms and never triggers
+    /// a thinking-model reasoning loop.
+    pub fn compact_session_fast(
+        &self,
+        session: &mut Session,
+        keep_recent: usize,
+    ) -> Result<CompactOutcome> {
+        let before_tokens = Self::estimate_session_tokens(&session.messages);
+        let has_system = session
+            .messages
+            .first()
+            .map(|m| m.role == "system")
+            .unwrap_or(false);
+        let body_start = if has_system { 1 } else { 0 };
+        let body_len = session.messages.len().saturating_sub(body_start);
+
+        if body_len <= keep_recent.max(2) {
+            anyhow::bail!("Percakapan masih singkat ({} pesan), belum perlu dikompak.", body_len);
+        }
+
+        let mut split_at = session.messages.len().saturating_sub(keep_recent);
+        while split_at > body_start
+            && session
+                .messages
+                .get(split_at)
+                .map(|m| m.role == "tool")
+                .unwrap_or(false)
+        {
+            split_at -= 1;
+        }
+        if split_at <= body_start {
+            anyhow::bail!("Belum ada cukup pesan lama di luar giliran aktif untuk dikompak.");
+        }
+
+        let older = session.messages[body_start..split_at].to_vec();
+        let removed_messages = older.len();
+        let summary_text = Self::deterministic_compact_summary(&older);
+        let summary_preview: String = summary_text.lines().take(5).collect::<Vec<_>>().join("\n");
+
+        let mut compacted = Vec::with_capacity(1 + 1 + (session.messages.len() - split_at));
+        if has_system {
+            compacted.push(session.messages[0].clone());
+        }
+        compacted.push(ChatMessage::user(summary_text));
+        compacted.extend(session.messages[split_at..].iter().cloned());
+        session.messages = compacted;
+        session.updated_at = chrono::Utc::now();
+        if self.persist_session {
+            SessionStore::save(session)?;
+        }
+
+        let after_tokens = Self::estimate_session_tokens(&session.messages);
+        Ok(CompactOutcome {
+            removed_messages,
+            before_tokens,
+            after_tokens,
+            used_llm_summary: false,
+            summary_preview,
+        })
+    }
+
     pub async fn compact_session(
         &self,
         session: &mut Session,

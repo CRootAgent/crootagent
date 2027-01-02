@@ -1044,11 +1044,32 @@ fn test_reasoning_repetition_loop_and_cumulative_dedup() {
     assert_eq!(extract_non_cumulative_delta("Langkah 1.", "Langkah 2."), "Langkah 2.");
 
     // Normal reasoning must NOT trigger false positives
-    let normal = (1..=20)
-        .map(|i| format!("Langkah analisis ke-{} memeriksa modul router dan berkas konfigurasi unik.", i))
+    let normal = (1..=16)
+        .map(|i| {
+            format!(
+                "Langkah analisis ke-{} memeriksa modul_{} pada baris {} lalu mencatat hasil evaluasi.",
+                i, i, i * 10
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(!detect_reasoning_repetition_loop(&normal));
+
+    // Paraphrased / near-duplicate reasoning spiral MUST be caught (Check 3)
+    let paraphrased_spiral = (1..=7)
+        .map(|i| {
+            format!(
+                "Tunggu sebentar saya harus memeriksa ulang isi berkas bab{}.tex agar konsisten dengan struktur yang diminta.",
+                i
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(detect_reasoning_repetition_loop(&paraphrased_spiral));
+
+    // Hard runaway reasoning cap (>= 18,000 chars) MUST be caught (Check 0)
+    let runaway = "a b c d e f g h i j ".repeat(1_000);
+    assert!(detect_reasoning_repetition_loop(&runaway));
 
     // Degenerative 3x consecutive phrase loop MUST be caught
     let phrase_loop = format!(

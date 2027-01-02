@@ -949,6 +949,7 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
         }
 
         let mut overflow_retries: usize = 0;
+        let mut last_auto_compact_iter: usize = 0;
 
         while iterations < max_iter {
             iterations += 1;
@@ -959,6 +960,7 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
             // Only mutate/compact history when truly near context_window threshold so earlier turns
             // keep an identical append-only prefix for LLM KV-cache hits.
             if iterations > 1
+                && iterations.saturating_sub(last_auto_compact_iter) >= 4
                 && Self::estimate_session_tokens(&session.messages) >= compact_threshold
             {
                 Self::prune_old_tool_outputs(&mut session.messages, 6);
@@ -966,11 +968,17 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                     && session.messages.len() > 10
                     && Self::estimate_session_tokens(&session.messages) >= compact_threshold
                 {
+                    if let Some(cb) = &self.stream_handler {
+                        cb(crate::provider::StreamDelta::Reset);
+                    }
                     self.emit_progress(match lang {
                         crate::i18n::UiLang::Id => "Meringkas konteks sesi otomatis di tengah tugas panjang...".to_string(),
                         _ => "Auto-compacting context during long task...".to_string(),
                     });
-                    let _ = self.compact_session(session, 8).await;
+                    // Use instant local deterministic compaction mid-task to avoid extra LLM
+                    // calls that can trigger slow thinking-model reasoning loops.
+                    let _ = self.compact_session_fast(session, 8);
+                    last_auto_compact_iter = iterations;
                 }
             }
             if continuation_count == 0 {
@@ -1013,7 +1021,7 @@ Skill Agen Tersedia (Auto = otomatis aktif bila relevan, Manual = hanya via `/<n
                             detected_limit, overflow_retries
                         ));
                         Self::prune_old_tool_outputs(&mut session.messages, 2);
-                        let _ = self.compact_session(session, 4).await;
+                        let _ = self.compact_session_fast(session, 4);
                         if Self::estimate_session_tokens(&session.messages) > target_tokens {
                             Self::emergency_trim_for_context_limit(session, target_tokens);
                         }

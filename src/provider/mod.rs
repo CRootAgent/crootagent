@@ -464,6 +464,11 @@ pub fn detect_reasoning_repetition_loop(text: &str) -> bool {
         }
     }
 
+    // Check 0: hard runaway reasoning ceiling (~4.5k thinking tokens in one turn without exiting)
+    if text.chars().count() >= 18_000 {
+        return true;
+    }
+
     // Check 2: exact 3x consecutive trailing phrase repeat (normalized whitespace, 32..=240 chars)
     let norm: Vec<char> = tail
         .split_whitespace()
@@ -482,6 +487,30 @@ pub fn detect_reasoning_repetition_loop(text: &str) -> bool {
         if a == b {
             let c = &norm[n - 3 * period..n - 2 * period];
             if b == c {
+                return true;
+            }
+        }
+    }
+
+    // Check 3: paraphrased/near-duplicate reasoning loop (same 8-word intra-line n-gram repeated
+    // >= 6 times inside the last 1,600 chars — catches Qwen/DeepSeek-R1 "Wait, let me check..."
+    // spirals without false positives on numbered lists or repeated module names)
+    let mut ngram_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for line in tail.lines() {
+        let words: Vec<String> = line
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_lowercase())
+            .collect();
+        if words.len() < 8 {
+            continue;
+        }
+        for win in words.windows(8) {
+            let key = win.join(" ");
+            let entry = ngram_counts.entry(key).or_insert(0);
+            *entry += 1;
+            if *entry >= 6 {
                 return true;
             }
         }
